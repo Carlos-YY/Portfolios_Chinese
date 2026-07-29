@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portfolio-studio-cn"
+version = "0.1.0"
+description = "A-share portfolio backtesting and optimization service"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "akshare>=1.17.0",
+  "fastapi>=0.115.0",
+  "numpy>=2.0.0",
+  "pandas>=2.2.0",
+  "pyarrow>=18.0.0",
+  "pydantic-settings>=2.6.0",
+  "pyportfolioopt>=1.6.0,<1.7.0",
+  "scipy>=1.14.0,<1.18.0",
+  "uvicorn[standard]>=0.32.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "httpx>=0.28.0",
+  "pytest>=8.3.0",
+  "pytest-cov>=6.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

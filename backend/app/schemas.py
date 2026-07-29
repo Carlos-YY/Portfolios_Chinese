@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
+
+
+class AssetType(StrEnum):
+    A_STOCK = "A_STOCK"
+    ETF = "ETF"
+    LOF = "LOF"
+    INDEX = "INDEX"
+
+
+class RebalanceFrequency(StrEnum):
+    NONE = "NONE"
+    MONTHLY = "MONTHLY"
+    QUARTERLY = "QUARTERLY"
+    SEMIANNUAL = "SEMIANNUAL"
+    YEARLY = "YEARLY"
+
+
+class OptimizerFamily(StrEnum):
+    MEAN_VARIANCE = "MEAN_VARIANCE"
+    SEMIVARIANCE = "SEMIVARIANCE"
+    CVAR = "CVAR"
+    CDAR = "CDAR"
+    HRP = "HRP"
+    CLA = "CLA"
+    BLACK_LITTERMAN = "BLACK_LITTERMAN"
+    TRACKING_ERROR = "TRACKING_ERROR"
+
+
+class OptimizationObjective(StrEnum):
+    MAX_SHARPE = "MAX_SHARPE"
+    MIN_VOLATILITY = "MIN_VOLATILITY"
+    MAX_RETURN = "MAX_RETURN"
+    TARGET_RETURN = "TARGET_RETURN"
+    TARGET_RISK = "TARGET_RISK"
+    MAX_QUADRATIC_UTILITY = "MAX_QUADRATIC_UTILITY"
+    MIN_SEMIVARIANCE = "MIN_SEMIVARIANCE"
+    TARGET_SEMIDEVIATION = "TARGET_SEMIDEVIATION"
+    MIN_CVAR = "MIN_CVAR"
+    TARGET_CVAR = "TARGET_CVAR"
+    MIN_CDAR = "MIN_CDAR"
+    TARGET_CDAR = "TARGET_CDAR"
+    HRP = "HRP"
+    MIN_TRACKING_ERROR = "MIN_TRACKING_ERROR"
+
+
+class ReturnEstimator(StrEnum):
+    HISTORICAL_MEAN = "HISTORICAL_MEAN"
+    EMA = "EMA"
+    CAPM = "CAPM"
+
+
+class RiskEstimator(StrEnum):
+    SAMPLE = "SAMPLE"
+    SEMICOVARIANCE = "SEMICOVARIANCE"
+    EXPONENTIAL = "EXPONENTIAL"
+    LW_VARIANCE = "LW_VARIANCE"
+    LW_FACTOR = "LW_FACTOR"
+    LW_CORRELATION = "LW_CORRELATION"
+    ORACLE = "ORACLE"
+
+
+OPTIMIZER_OBJECTIVES: dict[OptimizerFamily, set[OptimizationObjective]] = {
+    OptimizerFamily.MEAN_VARIANCE: {
+        OptimizationObjective.MAX_SHARPE, OptimizationObjective.MIN_VOLATILITY,
+        OptimizationObjective.MAX_RETURN, OptimizationObjective.TARGET_RETURN,
+        OptimizationObjective.TARGET_RISK, OptimizationObjective.MAX_QUADRATIC_UTILITY,
+    },
+    OptimizerFamily.SEMIVARIANCE: {
+        OptimizationObjective.MIN_SEMIVARIANCE, OptimizationObjective.TARGET_RETURN,
+        OptimizationObjective.TARGET_SEMIDEVIATION, OptimizationObjective.MAX_QUADRATIC_UTILITY,
+    },
+    OptimizerFamily.CVAR: {
+        OptimizationObjective.MIN_CVAR, OptimizationObjective.TARGET_RETURN, OptimizationObjective.TARGET_CVAR,
+    },
+    OptimizerFamily.CDAR: {
+        OptimizationObjective.MIN_CDAR, OptimizationObjective.TARGET_RETURN, OptimizationObjective.TARGET_CDAR,
+    },
+    OptimizerFamily.HRP: {OptimizationObjective.HRP},
+    OptimizerFamily.CLA: {OptimizationObjective.MAX_SHARPE, OptimizationObjective.MIN_VOLATILITY},
+    OptimizerFamily.BLACK_LITTERMAN: {
+        OptimizationObjective.MAX_SHARPE, OptimizationObjective.MIN_VOLATILITY,
+        OptimizationObjective.TARGET_RETURN, OptimizationObjective.TARGET_RISK,
+        OptimizationObjective.MAX_QUADRATIC_UTILITY,
+    },
+    OptimizerFamily.TRACKING_ERROR: {OptimizationObjective.MIN_TRACKING_ERROR},
+}
+
+
+class Asset(BaseModel):
+    id: str
+    code: str
+    name: str
+    asset_type: AssetType
+    exchange: str
+    market_cap: float | None = None
+    active: bool = True
+    updated_at: datetime | None = None
+
+
+class PortfolioPosition(BaseModel):
+    asset_id: str
+    code: str | None = None
+    name: str | None = None
+    asset_type: AssetType | None = None
+    weight: float = Field(ge=0, le=1)
+
+
+class PortfolioCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    positions: list[PortfolioPosition] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_weights(self) -> "PortfolioCreate":
+        if abs(sum(item.weight for item in self.positions) - 1) > 1e-5:
+            raise ValueError("组合权重合计必须为 100%")
+        if len({item.asset_id for item in self.positions}) != len(self.positions):
+            raise ValueError("组合中存在重复资产")
+        return self
+
+
+class Portfolio(PortfolioCreate):
+    id: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class FeeConfig(BaseModel):
+    enabled: bool = False
+    commission_bps: float = Field(default=2.5, ge=0, le=100)
+    stamp_duty_bps: float = Field(default=5.0, ge=0, le=100)
+    slippage_bps: float = Field(default=0.0, ge=0, le=100)
+
+
+class BacktestRequest(BaseModel):
+    positions: list[PortfolioPosition] = Field(min_length=1, max_length=100)
+    start_date: date
+    end_date: date
+    initial_capital: float = Field(default=100_000, gt=0)
+    rebalance: RebalanceFrequency = RebalanceFrequency.QUARTERLY
+    benchmark_id: str = "INDEX:000300"
+    risk_free_rate: float = Field(default=0.02, ge=-0.2, le=1)
+    fees: FeeConfig = Field(default_factory=FeeConfig)
+
+    @model_validator(mode="after")
+    def validate_request(self) -> "BacktestRequest":
+        if self.start_date >= self.end_date:
+            raise ValueError("结束日期必须晚于开始日期")
+        if abs(sum(item.weight for item in self.positions) - 1) > 1e-5:
+            raise ValueError("组合权重合计必须为 100%")
+        return self
+
+
+class AssetConstraint(BaseModel):
+    asset_id: str
+    min_weight: float | None = Field(default=None, ge=0, le=1)
+    max_weight: float | None = Field(default=None, ge=0, le=1)
+    frozen_weight: float | None = Field(default=None, ge=0, le=1)
+
+
+class BlackLittermanView(BaseModel):
+    asset_id: str
+    expected_return: float = Field(ge=-1, le=3)
+    confidence: float = Field(gt=0, le=1)
+
+
+class SecondaryObjectives(BaseModel):
+    l2_gamma: float = Field(default=0, ge=0, le=100)
+    turnover_penalty: float = Field(default=0, ge=0, le=1)
+
+
+class OptimizationRequest(BacktestRequest):
+    family: OptimizerFamily = OptimizerFamily.MEAN_VARIANCE
+    objective: OptimizationObjective = OptimizationObjective.MAX_SHARPE
+    return_estimator: ReturnEstimator = ReturnEstimator.HISTORICAL_MEAN
+    risk_estimator: RiskEstimator = RiskEstimator.LW_VARIANCE
+    ema_span: int = Field(default=500, ge=20, le=2000)
+    exp_cov_span: int = Field(default=180, ge=20, le=2000)
+    training_years: int = Field(default=3)
+    optimization_date: date | None = None
+    reoptimize: str = Field(default="ONCE", pattern="^(ONCE|QUARTERLY|YEARLY)$")
+    target_return: float | None = Field(default=None, ge=-1, le=3)
+    target_risk: float | None = Field(default=None, gt=0, le=3)
+    risk_aversion: float = Field(default=1, gt=0, le=1000)
+    tail_confidence: float = Field(default=0.95, ge=0.9, le=0.99)
+    global_min_weight: float = Field(default=0, ge=0, le=1)
+    global_max_weight: float = Field(default=1, ge=0, le=1)
+    constraints: list[AssetConstraint] = Field(default_factory=list)
+    drop_correlated: bool = False
+    hrp_linkage: str = Field(default="single", pattern="^(single|complete|average)$")
+    bl_views: list[BlackLittermanView] = Field(default_factory=list)
+    bl_prior: str = Field(default="market", pattern="^(market|equal|estimator)$")
+    secondary: SecondaryObjectives = Field(default_factory=SecondaryObjectives)
+
+    @model_validator(mode="after")
+    def validate_optimization(self) -> "OptimizationRequest":
+        if self.objective not in OPTIMIZER_OBJECTIVES[self.family]:
+            raise ValueError("所选优化目标与策略族不兼容")
+        if self.training_years not in {1, 3, 5}:
+            raise ValueError("训练窗口只能为 1、3 或 5 年")
+        if self.global_min_weight > self.global_max_weight:
+            raise ValueError("全局最小权重不能大于最大权重")
+        if self.family == OptimizerFamily.BLACK_LITTERMAN and not self.bl_views:
+            raise ValueError("Black-Litterman 至少需要一个资产看法")
+        if self.objective in {OptimizationObjective.TARGET_RETURN} and self.target_return is None:
+            raise ValueError("该目标需要填写目标收益")
+        if self.objective in {
+            OptimizationObjective.TARGET_RISK,
+            OptimizationObjective.TARGET_SEMIDEVIATION,
+            OptimizationObjective.TARGET_CVAR,
+            OptimizationObjective.TARGET_CDAR,
+        } and self.target_risk is None:
+            raise ValueError("该目标需要填写目标风险")
+        return self
+
+
+class JobResponse(BaseModel):
+    id: str
+    kind: str
+    status: str
+    progress: int = 0
+    message: str | None = None
+    result: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SaveOptimizationRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
