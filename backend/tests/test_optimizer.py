@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from app.schemas import OptimizationRequest
-from app.services.optimizer import solve_once
+from app.services.optimizer import OptimizationError, solve_once
 
 
 @pytest.fixture(scope="module")
@@ -62,6 +62,97 @@ def test_all_optimizer_families_return_valid_weights(market_fixture, family, obj
 def test_incompatible_objective_is_rejected(market_fixture):
     with pytest.raises(ValueError, match="不兼容"):
         request_for("HRP", "MAX_SHARPE")
+
+
+def test_semivariance_target_return_checks_weight_bound_feasibility(market_fixture):
+    prices, benchmark, assets = market_fixture
+    positions = [
+        {"asset_id": "A_STOCK:000001", "weight": 0.25},
+        {"asset_id": "A_STOCK:600000", "weight": 0.25},
+        {"asset_id": "ETF:510300", "weight": 0.25},
+        {"asset_id": "LOF:160706", "weight": 0.25},
+    ]
+    request = OptimizationRequest.model_validate({
+        "positions": positions, "start_date": date(2020, 1, 2), "end_date": date(2022, 12, 1),
+        "family": "SEMIVARIANCE", "objective": "TARGET_RETURN", "training_years": 3,
+        "target_return": 0.08, "global_max_weight": 0.25,
+    })
+    with pytest.raises(OptimizationError, match="最高可达预期收益"):
+        solve_once(prices, benchmark, request, assets)
+
+
+def test_semivariance_target_return_solves_when_feasible(market_fixture):
+    prices, benchmark, assets = market_fixture
+    positions = [
+        {"asset_id": "A_STOCK:000001", "weight": 0.25},
+        {"asset_id": "A_STOCK:600000", "weight": 0.25},
+        {"asset_id": "ETF:510300", "weight": 0.25},
+        {"asset_id": "LOF:160706", "weight": 0.25},
+    ]
+    request = OptimizationRequest.model_validate({
+        "positions": positions, "start_date": date(2020, 1, 2), "end_date": date(2022, 12, 1),
+        "family": "SEMIVARIANCE", "objective": "TARGET_RETURN", "training_years": 3,
+        "target_return": 0.08,
+    })
+    result = solve_once(prices, benchmark, request, assets)
+    assert sum(result.weights.values()) == pytest.approx(1, abs=1e-6)
+    assert result.expected_return >= 0.08
+
+
+def test_semivariance_target_return_translates_solver_infeasible(monkeypatch, market_fixture):
+    from pypfopt import EfficientSemivariance
+    from pypfopt.exceptions import OptimizationError as PyPortfolioOptError
+
+    prices, benchmark, assets = market_fixture
+    positions = [
+        {"asset_id": "A_STOCK:000001", "weight": 0.25},
+        {"asset_id": "A_STOCK:600000", "weight": 0.25},
+        {"asset_id": "ETF:510300", "weight": 0.25},
+        {"asset_id": "LOF:160706", "weight": 0.25},
+    ]
+    request = OptimizationRequest.model_validate({
+        "positions": positions, "start_date": date(2020, 1, 2), "end_date": date(2022, 12, 1),
+        "family": "SEMIVARIANCE", "objective": "TARGET_RETURN", "training_years": 3,
+        "target_return": 0.08,
+    })
+
+    def raise_infeasible(*_, **__):
+        raise PyPortfolioOptError("Please check your objectives/constraints or use a different solver.", "Solver status: infeasible")
+
+    monkeypatch.setattr(EfficientSemivariance, "efficient_return", raise_infeasible)
+    with pytest.raises(OptimizationError) as error:
+        solve_once(prices, benchmark, request, assets)
+    message = str(error.value)
+    assert "目标收益优化不可行" in message
+    assert "Please check" not in message
+    assert "Solver status" not in message
+
+
+def test_black_litterman_rejects_duplicate_views():
+    payload = {
+        "positions": [{"asset_id": "A_STOCK:000001", "weight": 0.5}, {"asset_id": "ETF:510300", "weight": 0.5}],
+        "start_date": date(2020, 1, 2), "end_date": date(2022, 12, 1),
+        "family": "BLACK_LITTERMAN", "objective": "MIN_VOLATILITY", "training_years": 3,
+        "bl_prior": "equal",
+        "bl_views": [
+            {"asset_id": "A_STOCK:000001", "expected_return": 0.08, "confidence": 0.6},
+            {"asset_id": "A_STOCK:000001", "expected_return": 0.1, "confidence": 0.7},
+        ],
+    }
+    with pytest.raises(ValueError, match="不能重复"):
+        OptimizationRequest.model_validate(payload)
+
+
+def test_black_litterman_rejects_views_outside_positions():
+    payload = {
+        "positions": [{"asset_id": "A_STOCK:000001", "weight": 0.5}, {"asset_id": "ETF:510300", "weight": 0.5}],
+        "start_date": date(2020, 1, 2), "end_date": date(2022, 12, 1),
+        "family": "BLACK_LITTERMAN", "objective": "MIN_VOLATILITY", "training_years": 3,
+        "bl_prior": "equal",
+        "bl_views": [{"asset_id": "LOF:160706", "expected_return": 0.08, "confidence": 0.6}],
+    }
+    with pytest.raises(ValueError, match="必须来自当前组合"):
+        OptimizationRequest.model_validate(payload)
 
 
 def test_cla_max_sharpe_and_frontier(market_fixture):

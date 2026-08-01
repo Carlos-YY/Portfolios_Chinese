@@ -206,8 +206,15 @@ class OptimizationRequest(BacktestRequest):
             raise ValueError("训练窗口只能为 1、3 或 5 年")
         if self.global_min_weight > self.global_max_weight:
             raise ValueError("全局最小权重不能大于最大权重")
-        if self.family == OptimizerFamily.BLACK_LITTERMAN and not self.bl_views:
-            raise ValueError("Black-Litterman 至少需要一个资产看法")
+        if self.family == OptimizerFamily.BLACK_LITTERMAN:
+            if not self.bl_views:
+                raise ValueError("Black-Litterman 至少需要一个资产看法")
+            position_ids = {item.asset_id for item in self.positions}
+            view_ids = [item.asset_id for item in self.bl_views]
+            if len(set(view_ids)) != len(view_ids):
+                raise ValueError("Black-Litterman 资产看法不能重复")
+            if any(asset_id not in position_ids for asset_id in view_ids):
+                raise ValueError("Black-Litterman 资产看法必须来自当前组合")
         if self.objective in {OptimizationObjective.TARGET_RETURN} and self.target_return is None:
             raise ValueError("该目标需要填写目标收益")
         if self.objective in {

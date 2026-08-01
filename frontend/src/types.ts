@@ -65,6 +65,8 @@ export interface OptimizationResult {
     prior_mode?: string;
     prior_returns?: Record<string, number>;
     posterior_returns?: Record<string, number>;
+    views?: Record<string, number>;
+    view_confidences?: Record<string, number>;
     tracking_error?: number;
   };
   weight_history: Array<{ date: string; weights: Record<string, number> }>;

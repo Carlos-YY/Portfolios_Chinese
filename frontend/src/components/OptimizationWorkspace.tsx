@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Play, SlidersHorizontal } from "lucide-react";
+import { Check, Pencil, Play, SlidersHorizontal, X } from "lucide-react";
 import { api } from "../api";
 import { useJobRunner } from "../hooks";
 import type { Job, OptimizationResult, Portfolio, Position } from "../types";
@@ -27,6 +27,7 @@ const objectiveMap: Record<string, Array<{ value: string; label: string }>> = {
 };
 
 type ConstraintDraft = { min: string; max: string; frozen: boolean; frozenWeight: string };
+type BlViewDraft = { enabled: boolean; expected: string; confidence: string };
 
 export function OptimizationWorkspace({ positions, portfolioName, portfolios, activePortfolioId, onPortfolioSelect, onPortfolioSaved, initialJob = null }: {
   positions: Position[];
@@ -61,17 +62,24 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   const [turnover, setTurnover] = useState(0);
   const [hrpLinkage, setHrpLinkage] = useState("single");
   const [blPrior, setBlPrior] = useState("market");
-  const [blViews, setBlViews] = useState<Record<string, { expected: number; confidence: number }>>({});
+  const [blViews, setBlViews] = useState<Record<string, BlViewDraft>>({});
+  const [blDialogOpen, setBlDialogOpen] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const { job, error, run, reset } = useJobRunner<OptimizationResult>(initialJob);
 
-  useEffect(() => { setObjective(objectiveMap[family][0].value); }, [family]);
   useEffect(() => {
-    setBlViews((current) => Object.fromEntries(positions.map((item) => [item.asset_id, current[item.asset_id] || { expected: 8, confidence: 60 }])));
+    setObjective(objectiveMap[family][0].value);
+    setLocalError(null);
+    if (family === "BLACK_LITTERMAN") setBlDialogOpen(true);
+  }, [family]);
+  useEffect(() => {
+    setBlViews((current) => Object.fromEntries(positions.map((item) => [item.asset_id, current[item.asset_id] || { enabled: false, expected: "8", confidence: "60" }])));
     setAssetConstraints((current) => Object.fromEntries(positions.map((item) => [
       item.asset_id,
       current[item.asset_id] || { min: "", max: "", frozen: false, frozenWeight: (item.weight * 100).toFixed(1) },
     ])));
+    setLocalError(null);
   }, [positions]);
 
   const updateConstraint = (assetId: string, change: Partial<ConstraintDraft>) => {
@@ -81,6 +89,22 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
     }));
   };
 
+  const updateBlView = (assetId: string, change: Partial<BlViewDraft>) => {
+    setLocalError(null);
+    setBlViews((current) => ({
+      ...current,
+      [assetId]: { ...(current[assetId] || { enabled: false, expected: "8", confidence: "60" }), ...change },
+    }));
+  };
+
+  const setAllBlViewsEnabled = (enabled: boolean) => {
+    setLocalError(null);
+    setBlViews((current) => Object.fromEntries(positions.map((item) => [
+      item.asset_id,
+      { ...(current[item.asset_id] || { expected: "8", confidence: "60" }), enabled },
+    ])));
+  };
+
   const usesCovariance = ["MEAN_VARIANCE", "CLA", "BLACK_LITTERMAN"].includes(family);
   const supportsConstraints = family !== "HRP";
   const supportsSecondary = !["HRP", "CLA"].includes(family) && objective !== "MAX_SHARPE";
@@ -88,6 +112,27 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   const needsTargetRisk = ["TARGET_RISK", "TARGET_SEMIDEVIATION", "TARGET_CVAR", "TARGET_CDAR"].includes(objective);
   const isTail = ["CVAR", "CDAR"].includes(family);
   const estimatedLoad = positions.length > 50 || (isTail && trainingYears === "5");
+  const activeBlViews = positions.flatMap((item) => {
+    const draft = blViews[item.asset_id];
+    return draft?.enabled ? [{ item, draft }] : [];
+  });
+
+  const validateBlViews = () => {
+    if (family !== "BLACK_LITTERMAN") return null;
+    if (!activeBlViews.length) return "Black-Litterman 至少需要启用一个资产观点";
+    const invalid = activeBlViews.find(({ draft }) => {
+      const expected = Number(draft.expected);
+      const confidenceValue = Number(draft.confidence);
+      return !Number.isFinite(expected) || expected < -100 || expected > 300 || !Number.isFinite(confidenceValue) || confidenceValue <= 0 || confidenceValue > 100;
+    });
+    return invalid ? "观点收益需在 -100% 到 300% 之间，置信度需在 1% 到 100% 之间" : null;
+  };
+
+  const blViewPayload = () => activeBlViews.map(({ item, draft }) => ({
+    asset_id: item.asset_id,
+    expected_return: Number(draft.expected) / 100,
+    confidence: Number(draft.confidence) / 100,
+  }));
 
   const selectPortfolio = (portfolio: Portfolio) => {
     reset();
@@ -95,28 +140,36 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
     setSaveMessage(null);
   };
 
-  const submit = () => run(() => api.runOptimization({
-    positions, start_date: startDate, end_date: endDate, initial_capital: 100000, rebalance: "QUARTERLY",
-    benchmark_id: benchmark, risk_free_rate: riskFree / 100, fees: { enabled: false, commission_bps: 2.5, stamp_duty_bps: 5, slippage_bps: 0 },
-    family, objective, return_estimator: returnEstimator, risk_estimator: riskEstimator, ema_span: 500, exp_cov_span: 180,
-    training_years: Number(trainingYears), optimization_date: optimizationDate || null, reoptimize,
-    target_return: needsTargetReturn ? targetReturn / 100 : null, target_risk: needsTargetRisk ? targetRisk / 100 : null,
-    risk_aversion: riskAversion, tail_confidence: confidence / 100,
-    global_min_weight: minWeight / 100, global_max_weight: maxWeight / 100,
-    constraints: supportsConstraints ? positions.flatMap((item) => {
-      const draft = assetConstraints[item.asset_id];
-      if (!draft || (!draft.frozen && draft.min === "" && draft.max === "")) return [];
-      return [{
-        asset_id: item.asset_id,
-        min_weight: draft.min === "" ? null : Number(draft.min) / 100,
-        max_weight: draft.max === "" ? null : Number(draft.max) / 100,
-        frozen_weight: draft.frozen ? Number(draft.frozenWeight) / 100 : null,
-      }];
-    }) : [],
-    drop_correlated: dropCorrelated, hrp_linkage: hrpLinkage, bl_prior: blPrior,
-    bl_views: family === "BLACK_LITTERMAN" ? positions.map((item) => ({ asset_id: item.asset_id, expected_return: blViews[item.asset_id]?.expected / 100, confidence: blViews[item.asset_id]?.confidence / 100 })) : [],
-    secondary: { l2_gamma: supportsSecondary ? l2 : 0, turnover_penalty: supportsSecondary ? turnover / 10000 : 0 },
-  }));
+  const submit = () => {
+    const validationError = validateBlViews();
+    if (validationError) {
+      setLocalError(validationError);
+      return;
+    }
+    setLocalError(null);
+    run(() => api.runOptimization({
+      positions, start_date: startDate, end_date: endDate, initial_capital: 100000, rebalance: "QUARTERLY",
+      benchmark_id: benchmark, risk_free_rate: riskFree / 100, fees: { enabled: false, commission_bps: 2.5, stamp_duty_bps: 5, slippage_bps: 0 },
+      family, objective, return_estimator: returnEstimator, risk_estimator: riskEstimator, ema_span: 500, exp_cov_span: 180,
+      training_years: Number(trainingYears), optimization_date: optimizationDate || null, reoptimize,
+      target_return: needsTargetReturn ? targetReturn / 100 : null, target_risk: needsTargetRisk ? targetRisk / 100 : null,
+      risk_aversion: riskAversion, tail_confidence: confidence / 100,
+      global_min_weight: minWeight / 100, global_max_weight: maxWeight / 100,
+      constraints: supportsConstraints ? positions.flatMap((item) => {
+        const draft = assetConstraints[item.asset_id];
+        if (!draft || (!draft.frozen && draft.min === "" && draft.max === "")) return [];
+        return [{
+          asset_id: item.asset_id,
+          min_weight: draft.min === "" ? null : Number(draft.min) / 100,
+          max_weight: draft.max === "" ? null : Number(draft.max) / 100,
+          frozen_weight: draft.frozen ? Number(draft.frozenWeight) / 100 : null,
+        }];
+      }) : [],
+      drop_correlated: dropCorrelated, hrp_linkage: hrpLinkage, bl_prior: blPrior,
+      bl_views: family === "BLACK_LITTERMAN" ? blViewPayload() : [],
+      secondary: { l2_gamma: supportsSecondary ? l2 : 0, turnover_penalty: supportsSecondary ? turnover / 10000 : 0 },
+    }));
+  };
 
   const save = async () => {
     if (!job?.id) return;
@@ -184,13 +237,45 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
         </>}
         {family === "BLACK_LITTERMAN" && <div className="bl-views">
           <SelectField label="先验模型" value={blPrior} onChange={setBlPrior} options={[{ value: "market", label: "市场隐含先验" }, { value: "equal", label: "等权先验" }, { value: "estimator", label: "收益模型先验" }]} />
-          <span className="field-label">资产观点</span>
-          {positions.map((item) => <div className="view-row" key={item.asset_id}><span>{item.name}</span><label><input type="number" value={blViews[item.asset_id]?.expected ?? 8} onChange={(event) => setBlViews({ ...blViews, [item.asset_id]: { ...(blViews[item.asset_id] || { confidence: 60 }), expected: Number(event.target.value) } })} />%</label><label><input type="number" min="1" max="100" value={blViews[item.asset_id]?.confidence ?? 60} onChange={(event) => setBlViews({ ...blViews, [item.asset_id]: { ...(blViews[item.asset_id] || { expected: 8 }), confidence: Number(event.target.value) } })} />置信</label></div>)}
+          <div className="bl-summary">
+            <div><span className="field-label">资产观点</span><strong>{activeBlViews.length}/{positions.length} 已启用</strong></div>
+            <button type="button" className="secondary-button" onClick={() => setBlDialogOpen(true)}><Pencil size={14} />输入观点</button>
+          </div>
+          {activeBlViews.length ? <div className="bl-active-list">
+            {activeBlViews.map(({ item, draft }) => <span key={item.asset_id}>{item.name} {draft.expected}% / {draft.confidence}%</span>)}
+          </div> : <p className="muted compact">启用至少一个资产观点后，Black-Litterman 才会融合主观收益判断。</p>}
         </div>}
         {estimatedLoad && <div className="inline-message warning">资产数或尾部模型窗口较大，计算可能需要较长时间。</div>}
         <button className="run-button" onClick={submit} disabled={positions.length < 2 || job?.status === "RUNNING"}><Play size={17} fill="currentColor" />开始优化</button>
-        {error && <div className="inline-message error">{error}</div>}
+        {(localError || error) && <div className="inline-message error">{localError || error}</div>}
       </aside>
+      {family === "BLACK_LITTERMAN" && blDialogOpen && <div className="modal-backdrop">
+        <div className="bl-dialog" role="dialog" aria-modal="true" aria-labelledby="bl-dialog-title">
+          <header>
+            <div><span className="eyebrow">Black-Litterman</span><h3 id="bl-dialog-title">观点输入</h3></div>
+            <button type="button" className="icon-button" aria-label="关闭观点输入" onClick={() => setBlDialogOpen(false)}><X size={16} /></button>
+          </header>
+          <div className="bl-dialog-actions">
+            <button type="button" onClick={() => setAllBlViewsEnabled(true)}>启用全部</button>
+            <button type="button" onClick={() => setAllBlViewsEnabled(false)}>清空观点</button>
+          </div>
+          <div className="bl-dialog-table">
+            <div className="bl-dialog-head"><span>资产</span><span>预期年化收益</span><span>置信度</span></div>
+            {positions.map((item) => {
+              const draft = blViews[item.asset_id] || { enabled: false, expected: "8", confidence: "60" };
+              return <div className="bl-dialog-row" key={item.asset_id}>
+                <label className="bl-enable"><input type="checkbox" aria-label={`启用${item.name}观点`} checked={draft.enabled} onChange={(event) => updateBlView(item.asset_id, { enabled: event.target.checked })} /><span title={item.name}>{item.name}</span><small>{item.code}</small></label>
+                <label><input type="number" aria-label={`${item.name}预期年化收益`} step="0.5" min="-100" max="300" value={draft.expected} disabled={!draft.enabled} onChange={(event) => updateBlView(item.asset_id, { expected: event.target.value })} /><span>%</span></label>
+                <label><input type="number" aria-label={`${item.name}置信度`} step="1" min="1" max="100" value={draft.confidence} disabled={!draft.enabled} onChange={(event) => updateBlView(item.asset_id, { confidence: event.target.value })} /><span>%</span></label>
+              </div>;
+            })}
+          </div>
+          <footer>
+            <span>{activeBlViews.length ? `${activeBlViews.length} 条观点将用于本次优化` : "还没有启用观点"}</span>
+            <button type="button" className="primary-button" onClick={() => setBlDialogOpen(false)}>应用观点</button>
+          </footer>
+        </div>
+      </div>}
       <main className="analysis-pane">
         {job && (job.status === "PENDING" || job.status === "RUNNING") && <JobProgress progress={job.progress} message={job.message} />}
         {job?.status === "COMPLETED" && job.result ? <OptimizationResults result={job.result} positions={positions} onSave={save} /> : !job && <EmptyState icon={<SlidersHorizontal size={28} />} title="选择优化策略" detail="至少添加两项资产，再配置目标和训练窗口" />}
