@@ -15,7 +15,7 @@
 
 ## 本地运行
 
-项目根目录：`/Users/carlos/Documents/Portfolios_Chinese`
+项目根目录：`/Users/carlos/Documents/项目/Portfolios_Chinese`
 
 常用命令：
 
@@ -188,12 +188,14 @@ SQLite 表：
 
 - 收益估计：历史均值、EMA、CAPM。
 - 风险估计：样本协方差、半协方差、指数加权、Ledoit-Wolf 系列、Oracle Approximating。
-- 权重约束：全局最小/最大、单资产最小/最大、冻结权重。
+- 权重约束：全局最小/最大、单资产最小/最大、冻结权重；HRP 暂不支持这些约束，提交非默认约束会返回 `UNSUPPORTED_CONSTRAINT`。
 - 可选剔除高度相关资产，阈值为绝对相关系数 0.95。
 - 二级目标：L2 分散化、换手惩罚；部分策略/目标不支持。
 - Black-Litterman 支持市场隐含、等权、收益模型三类先验，以及资产观点和置信度。
-- 优化日期为空时是样本内分析；填写首次优化日期时进入样本外分析。
+- 优化默认是样本外分析；未填写首次优化日期时，会按分析开始日期加训练窗口自动推导样本外起点。样本内分析必须显式设置 `analysis_mode=IN_SAMPLE`，结果会给出过拟合警告。
+- 样本外日期必须位于分析开始和结束日期之间；训练窗口必须早于分析结束日期，且必须保留最少样本外交易日。
 - 样本外模式可按季度或年度滚动再优化，并把优化权重作为调度表交给回测引擎。
+- 优化结果新增 `data_use`（训练/评估区间和日期推导方式）与 `warnings`；回测结果新增 `data_quality`（缺失天数、覆盖率和警告）。
 
 优化结果会同时包含：
 
@@ -231,6 +233,7 @@ SQLite 表：
 - `backend/tests/test_backtest.py`：回测指标、费用影响。
 - `backend/tests/test_optimizer.py`：八类优化策略是否返回有效权重。
 - `backend/tests/test_api.py`：组合 CRUD、异步回测 job、API 校验。
+- `backend/tests/test_jobs.py`：任务失败信息脱敏和重启后中断任务恢复。
 
 前端测试：
 
@@ -259,11 +262,17 @@ cd frontend && npm run test:e2e
 
 ## 开发注意事项
 
-- 项目当前目录本身不是 Git 仓库；改动前不要假设可以用 git diff 查看变更。
+- 项目当前目录是 Git 仓库；改动前仍应先查看 `git status`，不要覆盖已有未提交修改。
 - `backend/data` 是本地运行状态，包含数据库、行情缓存和分析结果；通常不要把它当作源码重构目标。
 - `frontend/node_modules` 和 `.venv` 是依赖目录，阅读项目时应跳过。
 - 组合权重在后端强校验，合计必须接近 100%。
 - 回测和优化任务是异步的，前端必须通过 `/api/jobs/{job_id}` 轮询结果。
+- 轮询时可以传 `include_result=false` 只取状态，任务完成后再读取完整结果；任务支持取消，进程重启后旧任务会变为 `ABANDONED`。
 - 优化器对数据量和约束可行性敏感，新增策略或约束时要补后端测试。
 - 涉及真实行情下载的逻辑依赖外部网络和数据源可用性；测试里通常使用 mock 或合成数据。
 - FastAPI 只有在 `frontend/dist` 存在时才会托管前端静态文件；生产运行前先 `make build`。
+- 后端测试通过 `PYTHONPATH=backend` 运行，`make test` 已包含该设置。
+- 行情缓存写入是原子的，并附带 `.meta.json` 元数据；损坏缓存会自动隔离并重建。
+- 组合更新必须携带 `expected_version`，前端使用当前版本提交；并发更新返回 409，不得通过 PUT 复活已删除组合。
+- 后台任务状态更新使用条件状态转换（CAS）；取消后不得被覆盖为完成，队列上限检查在提交锁内完成。
+- `make verify` 运行覆盖率、构建、生产静态托管 smoke、E2E、编译检查和 diff 检查；前端覆盖率依赖 `@vitest/coverage-v8`。

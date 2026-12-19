@@ -6,6 +6,42 @@ import { EmptyState } from "./ui";
 
 const typeNames = { A_STOCK: "A股", ETF: "ETF", LOF: "LOF", INDEX: "指数" } as const;
 
+function WeightField({ value, onChange }: { value: number; onChange: (weight: number) => void }) {
+  const [draft, setDraft] = useState((value * 100).toFixed(1));
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focused.current) setDraft((value * 100).toFixed(1));
+  }, [value]);
+  return (
+    <label className="weight-input">
+      <input
+        type="number" min="0" max="100" step="0.1" value={draft} aria-label="目标权重"
+        onFocus={() => { focused.current = true; }}
+        onChange={(event) => {
+          const raw = event.target.value;
+          setDraft(raw);
+          const percent = Number(raw);
+          if (raw.trim() !== "" && Number.isFinite(percent)) {
+            onChange(Math.max(0, Math.min(100, percent)) / 100);
+          }
+        }}
+        onBlur={() => {
+          focused.current = false;
+          const percent = Number(draft);
+          if (draft.trim() === "" || !Number.isFinite(percent)) {
+            setDraft((value * 100).toFixed(1));
+          } else {
+            const next = Math.max(0, Math.min(100, percent));
+            setDraft(next.toFixed(1));
+            onChange(next / 100);
+          }
+        }}
+      />
+      <span>%</span>
+    </label>
+  );
+}
+
 export function PortfolioEditor({
   positions, onChange, name, onNameChange, saved, activeId, onSelect, onCreateNew, onSaved, onDeleted,
 }: {
@@ -22,10 +58,12 @@ export function PortfolioEditor({
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Asset[]>([]);
+  const [activeIndex, setActiveIndex] = useState(0);
   const [searchStatus, setSearchStatus] = useState<"idle" | "searching" | "done" | "error">("idle");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const total = useMemo(() => positions.reduce((sum, item) => sum + item.weight, 0), [positions]);
 
@@ -33,17 +71,20 @@ export function PortfolioEditor({
     const normalized = query.trim();
     if (!normalized) { setResults([]); setSearchStatus("idle"); return; }
     let active = true;
+    const controller = new AbortController();
     setSearchStatus("searching");
     setResults([]);
+    setActiveIndex(0);
     const handle = window.setTimeout(async () => {
       try {
-        const matches = (await api.assets(normalized)).filter((item) => item.asset_type !== "INDEX");
+        const matches = (await api.assets(normalized, controller.signal)).filter((item) => item.asset_type !== "INDEX");
         if (active) { setResults(matches); setSearchStatus("done"); }
-      } catch {
+      } catch (reason) {
+        if (reason instanceof Error && reason.name === "AbortError") return;
         if (active) { setResults([]); setSearchStatus("error"); }
       }
     }, 180);
-    return () => { active = false; window.clearTimeout(handle); };
+    return () => { active = false; controller.abort(); window.clearTimeout(handle); };
   }, [query]);
 
   const focusSearch = () => searchInput.current?.focus();
@@ -57,6 +98,7 @@ export function PortfolioEditor({
     }]));
     setQuery("");
     setResults([]);
+    setActiveIndex(0);
   };
 
   const remove = (assetId: string) => {
@@ -64,20 +106,22 @@ export function PortfolioEditor({
     onChange(next.length ? equalize(next) : []);
   };
 
-  const updateWeight = (assetId: string, percent: number) => {
-    onChange(positions.map((item) => item.asset_id === assetId ? { ...item, weight: Math.max(0, percent / 100) } : item));
-  };
-
   const save = async () => {
     setMessage(null);
+    if (!name.trim()) { setMessage("请填写组合名称"); return; }
+    if (!positions.length) { setMessage("请至少添加一项资产"); return; }
+    if (Math.abs(total - 1) > 0.0001) { setMessage("权重合计必须为 100%"); return; }
+    if (saving) return;
+    setSaving(true);
     try {
       const existing = saved.find((item) => item.id === activeId);
       const portfolio = existing
-        ? await api.updatePortfolio(existing.id, name, positions)
+        ? await api.updatePortfolio(existing.id, name, positions, existing.version ?? 1)
         : await api.createPortfolio(name, positions);
       onSaved(portfolio);
       setMessage("组合已保存");
     } catch (reason) { setMessage(reason instanceof Error ? reason.message : "保存失败"); }
+    finally { setSaving(false); }
   };
 
   const load = (portfolio: Portfolio) => {
@@ -128,18 +172,42 @@ export function PortfolioEditor({
         <div className="portfolio-title-row">
           <input className="title-input" value={name} onChange={(event) => onNameChange(event.target.value)} aria-label="组合名称" />
           <div className="toolbar-actions">
-            <button className="icon-button" title="等权分配" onClick={() => positions.length && onChange(equalize(positions))}><Equal size={18} /></button>
-            <button className="primary-button" disabled={!positions.length || Math.abs(total - 1) > 0.0001} onClick={save}><Save size={16} />保存</button>
+            <button className="icon-button" title="等权分配" aria-label="等权分配" onClick={() => positions.length && onChange(equalize(positions))}><Equal size={18} /></button>
+            <button className="primary-button" disabled={saving || !positions.length || Math.abs(total - 1) > 0.0001} onClick={save}><Save size={16} />{saving ? "保存中" : "保存"}</button>
           </div>
         </div>
         <div className="asset-search">
           <Search size={17} />
-          <input ref={searchInput} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="输入代码前缀或资产名称" aria-label="搜索资产" autoComplete="off" />
+          <input
+            ref={searchInput} value={query} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                setActiveIndex((index) => results.length ? Math.min(index + 1, results.length - 1) : 0);
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                setActiveIndex((index) => Math.max(index - 1, 0));
+              } else if (event.key === "Enter" && results[activeIndex]) {
+                event.preventDefault();
+                add(results[activeIndex]);
+              } else if (event.key === "Escape") {
+                setQuery("");
+                setResults([]);
+              }
+            }}
+            placeholder="输入代码前缀或资产名称" aria-label="搜索资产" autoComplete="off"
+            role="combobox" aria-expanded={Boolean(query.trim() && searchStatus !== "searching")} aria-controls="asset-search-results"
+            aria-activedescendant={results[activeIndex] ? `asset-option-${results[activeIndex].id}` : undefined}
+          />
           {searchStatus === "searching" && <span className="muted">检索中</span>}
           {query.trim() && searchStatus !== "searching" && (results.length > 0 || searchStatus === "done" || searchStatus === "error") && (
-            <div className="search-results">
-              {results.length > 0 ? results.map((asset) => (
-                <button key={asset.id} onClick={() => add(asset)} disabled={positions.some((item) => item.asset_id === asset.id)}>
+            <div className="search-results" id="asset-search-results" role="listbox" aria-label="资产搜索结果">
+              {results.length > 0 ? results.map((asset, index) => (
+                <button
+                  key={asset.id} id={`asset-option-${asset.id}`} role="option" aria-selected={index === activeIndex}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onClick={() => add(asset)} disabled={positions.some((item) => item.asset_id === asset.id)}
+                >
                   <span className="asset-mark">{typeNames[asset.asset_type]}</span>
                   <span><strong>{asset.name}</strong><small>{asset.code} · {asset.exchange}</small></span>
                   <Plus size={16} />
@@ -159,14 +227,14 @@ export function PortfolioEditor({
               <div className="position-row" key={item.asset_id}>
                 <div><strong>{item.name}</strong><small>{item.code}</small></div>
                 <span className="asset-mark">{typeNames[item.asset_type]}</span>
-                <label className="weight-input"><input type="number" min="0" max="100" step="0.1" value={(item.weight * 100).toFixed(1)} onChange={(event) => updateWeight(item.asset_id, Number(event.target.value))} /><span>%</span></label>
-                <button className="icon-button danger" title="移除资产" onClick={() => remove(item.asset_id)}><Trash2 size={16} /></button>
+                <WeightField value={item.weight} onChange={(weight) => onChange(positions.map((position) => position.asset_id === item.asset_id ? { ...position, weight } : position))} />
+                <button className="icon-button danger" title="移除资产" aria-label={`移除资产 ${item.name}`} onClick={() => remove(item.asset_id)}><Trash2 size={16} /></button>
               </div>
             ))}
             <div className="weight-total"><span>权重合计</span><strong className={Math.abs(total - 1) < 0.0001 ? "valid" : "invalid"}>{(total * 100).toFixed(1)}%</strong></div>
           </div>
         )}
-        {message && <div className={message.includes("已保存") || message.includes("已删除") ? "inline-message success" : "inline-message error"}>{message}</div>}
+        {message && <div role={message.includes("已保存") || message.includes("已删除") ? "status" : "alert"} className={message.includes("已保存") || message.includes("已删除") ? "inline-message success" : "inline-message error"}>{message}</div>}
       </div>
     </div>
   );

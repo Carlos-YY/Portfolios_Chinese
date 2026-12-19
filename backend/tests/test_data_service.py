@@ -1,8 +1,9 @@
 import pandas as pd
+import pytest
 
 from app.database import create_database
 from app.schemas import Asset, AssetType
-from app.services.data_service import MarketDataService
+from app.services.data_service import MarketDataError, MarketDataService
 
 
 def test_normalize_chinese_history_columns():
@@ -107,3 +108,31 @@ def test_history_falls_back_to_sina_for_funds(tmp_path, monkeypatch):
 
     assert fake.history_symbols == ["sz160706"]
     assert result.iloc[0]["close"] == 1.1
+
+
+def test_corrupt_cache_is_recovered_and_reports_metadata(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    fake = FakeAkshare()
+    monkeypatch.setattr(service, "_akshare", lambda: fake)
+    asset = Asset(id="ETF:510300", code="510300", name="沪深300ETF", asset_type=AssetType.ETF, exchange="SH")
+    database.upsert_assets([asset])
+    path = service._cache_path(database.get_asset("ETF:510300"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"not a parquet file")
+
+    result = service.get_history("ETF:510300", pd.Timestamp("2024-01-02").date(), pd.Timestamp("2024-01-03").date())
+
+    assert result["close"].tolist() == [1.1, 1.2]
+    assert path.exists()
+    assert path.with_suffix(".meta.json").exists()
+    assert not list(path.parent.glob("*.tmp"))
+
+
+def test_normalize_history_rejects_nonpositive_close():
+    raw = pd.DataFrame({
+        "日期": ["2024-01-02"], "开盘": [1.0], "收盘": [0.0],
+        "最高": [1.0], "最低": [0.0],
+    })
+    with pytest.raises(MarketDataError, match="非正"):
+        MarketDataService.normalize_history(raw)

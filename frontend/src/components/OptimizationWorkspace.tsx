@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Pencil, Play, SlidersHorizontal, X } from "lucide-react";
 import { api } from "../api";
 import { useJobRunner } from "../hooks";
@@ -45,6 +45,7 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   const [optimizationDate, setOptimizationDate] = useState(yearsAgo(3));
   const [trainingYears, setTrainingYears] = useState("3");
   const [reoptimize, setReoptimize] = useState("QUARTERLY");
+  const [analysisMode, setAnalysisMode] = useState("OUT_OF_SAMPLE");
   const [returnEstimator, setReturnEstimator] = useState("HISTORICAL_MEAN");
   const [riskEstimator, setRiskEstimator] = useState("LW_VARIANCE");
   const [benchmark, setBenchmark] = useState("INDEX:000300");
@@ -66,7 +67,9 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   const [blDialogOpen, setBlDialogOpen] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
-  const { job, error, run, reset } = useJobRunner<OptimizationResult>(initialJob);
+  const [saving, setSaving] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const { job, error, run, reset, cancel } = useJobRunner<OptimizationResult>(initialJob);
 
   useEffect(() => {
     setObjective(objectiveMap[family][0].value);
@@ -81,6 +84,20 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
     ])));
     setLocalError(null);
   }, [positions]);
+
+  useEffect(() => {
+    if (!blDialogOpen) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setBlDialogOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      previous?.focus();
+    };
+  }, [blDialogOpen]);
 
   const updateConstraint = (assetId: string, change: Partial<ConstraintDraft>) => {
     setAssetConstraints((current) => ({
@@ -128,6 +145,43 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
     return invalid ? "观点收益需在 -100% 到 300% 之间，置信度需在 1% 到 100% 之间" : null;
   };
 
+  const validateForm = () => {
+    if (positions.length < 2) return "至少需要添加两项资产";
+    if (!startDate || !endDate || startDate >= endDate) return "分析结束日期必须晚于开始日期";
+    const total = positions.reduce((sum, item) => sum + item.weight, 0);
+    if (Math.abs(total - 1) > 0.0001) return "组合权重合计必须为 100%";
+    if (![minWeight, maxWeight, riskFree, riskAversion, confidence, l2, turnover].every(Number.isFinite)) {
+      return "参数中包含无效数字";
+    }
+    if (minWeight < 0 || maxWeight > 100 || minWeight > maxWeight) return "单项权重范围必须在 0% 到 100% 之间，且最小值不大于最大值";
+    if (riskFree < -100 || riskFree > 100) return "无风险利率必须在 -100% 到 100% 之间";
+    if (riskAversion <= 0) return "风险厌恶系数必须大于 0";
+    if (confidence < 90 || confidence > 99) return "尾部置信度必须在 90% 到 99% 之间";
+    if (l2 < 0 || turnover < 0) return "二级目标参数不能为负数";
+    if (needsTargetReturn && (!Number.isFinite(targetReturn) || targetReturn < -100 || targetReturn > 300)) {
+      return "目标年化收益必须在 -100% 到 300% 之间";
+    }
+    if (needsTargetRisk && (!Number.isFinite(targetRisk) || targetRisk <= 0 || targetRisk > 300)) {
+      return "目标风险必须大于 0% 且不超过 300%";
+    }
+    for (const item of positions) {
+      const draft = assetConstraints[item.asset_id];
+      if (!draft || (!draft.frozen && draft.min === "" && draft.max === "")) continue;
+      const lower = draft.min === "" ? minWeight : Number(draft.min);
+      const upper = draft.max === "" ? maxWeight : Number(draft.max);
+      if (!Number.isFinite(lower) || !Number.isFinite(upper) || lower < 0 || upper > 100 || lower > upper) {
+        return `${item.name} 的单资产权重范围无效`;
+      }
+      if (draft.frozen) {
+        const frozen = Number(draft.frozenWeight);
+        if (!Number.isFinite(frozen) || frozen < lower || frozen > upper) {
+          return `${item.name} 的冻结权重必须位于其最小与最大权重之间`;
+        }
+      }
+    }
+    return validateBlViews();
+  };
+
   const blViewPayload = () => activeBlViews.map(({ item, draft }) => ({
     asset_id: item.asset_id,
     expected_return: Number(draft.expected) / 100,
@@ -141,17 +195,19 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   };
 
   const submit = () => {
-    const validationError = validateBlViews();
+    const validationError = validateForm();
     if (validationError) {
       setLocalError(validationError);
       return;
     }
     setLocalError(null);
-    run(() => api.runOptimization({
+    void run(() => api.runOptimization({
       positions, start_date: startDate, end_date: endDate, initial_capital: 100000, rebalance: "QUARTERLY",
       benchmark_id: benchmark, risk_free_rate: riskFree / 100, fees: { enabled: false, commission_bps: 2.5, stamp_duty_bps: 5, slippage_bps: 0 },
       family, objective, return_estimator: returnEstimator, risk_estimator: riskEstimator, ema_span: 500, exp_cov_span: 180,
-      training_years: Number(trainingYears), optimization_date: optimizationDate || null, reoptimize,
+      training_years: Number(trainingYears),
+      optimization_date: analysisMode === "IN_SAMPLE" ? null : (optimizationDate || null),
+      analysis_mode: analysisMode as "OUT_OF_SAMPLE" | "IN_SAMPLE", reoptimize,
       target_return: needsTargetReturn ? targetReturn / 100 : null, target_risk: needsTargetRisk ? targetRisk / 100 : null,
       risk_aversion: riskAversion, tail_confidence: confidence / 100,
       global_min_weight: minWeight / 100, global_max_weight: maxWeight / 100,
@@ -172,12 +228,14 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   };
 
   const save = async () => {
-    if (!job?.id) return;
+    if (!job?.id || !job.result || saving) return;
+    setSaving(true);
     try {
       const portfolio = await api.saveOptimization(job.id, `${portfolioName} · 优化`);
       onPortfolioSaved(portfolio);
       setSaveMessage("优化组合已保存到组合库");
     } catch (reason) { setSaveMessage(reason instanceof Error ? reason.message : "保存失败"); }
+    finally { setSaving(false); }
   };
 
   return (
@@ -205,6 +263,10 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
           <label className="field"><span>分析结束</span><input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} /></label>
         </div>
         <label className="field"><span>首次优化日期</span><input type="date" value={optimizationDate} onChange={(event) => setOptimizationDate(event.target.value)} /></label>
+        <SelectField label="数据使用模式" value={analysisMode} onChange={setAnalysisMode} options={[
+          { value: "OUT_OF_SAMPLE", label: "样本外（推荐）" },
+          { value: "IN_SAMPLE", label: "样本内（仅研究，可能过拟合）" },
+        ]} />
         <div className="field-grid two">
           <SelectField label="训练窗口" value={trainingYears} onChange={setTrainingYears} options={[{ value: "1", label: "1年" }, { value: "3", label: "3年" }, { value: "5", label: "5年" }]} />
           <SelectField label="滚动再优化" value={reoptimize} onChange={setReoptimize} options={[{ value: "ONCE", label: "仅一次" }, { value: "QUARTERLY", label: "每季度" }, { value: "YEARLY", label: "每年" }]} />
@@ -246,11 +308,12 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
           </div> : <p className="muted compact">启用至少一个资产观点后，Black-Litterman 才会融合主观收益判断。</p>}
         </div>}
         {estimatedLoad && <div className="inline-message warning">资产数或尾部模型窗口较大，计算可能需要较长时间。</div>}
-        <button className="run-button" onClick={submit} disabled={positions.length < 2 || job?.status === "RUNNING"}><Play size={17} fill="currentColor" />开始优化</button>
-        {(localError || error) && <div className="inline-message error">{localError || error}</div>}
+        <button className="run-button" onClick={submit} disabled={positions.length < 2 || ["PENDING", "RUNNING"].includes(job?.status || "")}><Play size={17} fill="currentColor" />开始优化</button>
+        {(["PENDING", "RUNNING"].includes(job?.status || "")) && <button type="button" className="secondary-button" onClick={() => void cancel()}>取消任务</button>}
+        {(localError || error) && <div className="inline-message error" role="alert">{localError || error}</div>}
       </aside>
       {family === "BLACK_LITTERMAN" && blDialogOpen && <div className="modal-backdrop">
-        <div className="bl-dialog" role="dialog" aria-modal="true" aria-labelledby="bl-dialog-title">
+        <div ref={dialogRef} className="bl-dialog" role="dialog" aria-modal="true" aria-labelledby="bl-dialog-title" tabIndex={-1}>
           <header>
             <div><span className="eyebrow">Black-Litterman</span><h3 id="bl-dialog-title">观点输入</h3></div>
             <button type="button" className="icon-button" aria-label="关闭观点输入" onClick={() => setBlDialogOpen(false)}><X size={16} /></button>
@@ -278,8 +341,8 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
       </div>}
       <main className="analysis-pane">
         {job && (job.status === "PENDING" || job.status === "RUNNING") && <JobProgress progress={job.progress} message={job.message} />}
-        {job?.status === "COMPLETED" && job.result ? <OptimizationResults result={job.result} positions={positions} onSave={save} /> : !job && <EmptyState icon={<SlidersHorizontal size={28} />} title="选择优化策略" detail="至少添加两项资产，再配置目标和训练窗口" />}
-        {saveMessage && <div className={saveMessage.includes("已保存") ? "toast success" : "toast error"}>{saveMessage}</div>}
+        {job?.status === "COMPLETED" && job.result ? <OptimizationResults result={job.result} positions={positions} onSave={save} saving={saving} /> : !job && <EmptyState icon={<SlidersHorizontal size={28} />} title="选择优化策略" detail="至少添加两项资产，再配置目标和训练窗口" />}
+        {saveMessage && <div role={saveMessage.includes("已保存") ? "status" : "alert"} className={saveMessage.includes("已保存") ? "toast success" : "toast error"}>{saveMessage}</div>}
       </main>
     </div>
   );

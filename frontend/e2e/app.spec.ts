@@ -62,7 +62,7 @@ test("创建组合并完成多策略优化、错误恢复和保存", async ({ pa
   await page.goto("/");
   for (const query of ["000001", "510300"]) {
     await page.getByLabel("搜索资产").fill(query);
-    await page.getByRole("button", { name: query === "000001" ? /平安银行/ : /沪深300ETF/ }).click();
+    await page.getByRole("option", { name: query === "000001" ? /平安银行/ : /沪深300ETF/ }).click();
   }
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByText("组合已保存")).toBeVisible();

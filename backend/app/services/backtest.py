@@ -49,10 +49,12 @@ def calculate_metrics(nav: pd.Series, risk_free_rate: float) -> dict[str, float]
     total_return = nav.iloc[-1] / nav.iloc[0] - 1
     cagr = (nav.iloc[-1] / nav.iloc[0]) ** (1 / years) - 1
     volatility = returns.std(ddof=1) * np.sqrt(TRADING_DAYS) if len(returns) > 1 else 0
-    downside = returns[returns < risk_free_rate / TRADING_DAYS]
-    downside_dev = downside.std(ddof=1) * np.sqrt(TRADING_DAYS) if len(downside) > 1 else 0
-    sharpe = (cagr - risk_free_rate) / volatility if volatility > 0 else 0
-    sortino = (cagr - risk_free_rate) / downside_dev if downside_dev > 0 else 0
+    daily_excess = returns - risk_free_rate / TRADING_DAYS
+    excess_return = float(returns.mean() * TRADING_DAYS) - risk_free_rate
+    downside = daily_excess.clip(upper=0)
+    downside_dev = float(np.sqrt((downside**2).mean()) * np.sqrt(TRADING_DAYS))
+    sharpe = excess_return / volatility if volatility > 0 else 0
+    sortino = excess_return / downside_dev if downside_dev > 0 else 0
     drawdown = nav / nav.cummax() - 1
     max_drawdown = drawdown.min()
     calmar = cagr / abs(max_drawdown) if max_drawdown < 0 else 0
@@ -74,24 +76,60 @@ def run_backtest(
 ) -> dict[str, Any]:
     if prices.empty:
         raise BacktestError("没有可用于回测的行情")
+    if not target_weights:
+        raise BacktestError("组合至少需要一项资产")
     columns = list(target_weights)
+    if len(columns) != len(set(columns)):
+        raise BacktestError("组合中存在重复资产")
     prices = prices.reindex(columns=columns).sort_index()
     first_valid = [prices[column].first_valid_index() for column in columns]
     if any(value is None for value in first_valid):
         raise BacktestError("至少一个资产没有有效行情")
     effective_start = max(value for value in first_valid if value is not None)
-    prices = prices.loc[effective_start:].ffill().dropna(how="any")
+    raw_prices = prices.loc[effective_start:].copy()
+    filled_prices = raw_prices.ffill().dropna(how="any")
+    missing_by_asset = {column: int(raw_prices[column].isna().sum()) for column in columns}
+    prices = filled_prices
     benchmark_prices = benchmark_prices.reindex(prices.index).ffill().dropna()
     common = prices.index.intersection(benchmark_prices.index)
     prices = prices.loc[common]
     benchmark_prices = benchmark_prices.loc[common]
     if len(prices) < 3:
         raise BacktestError("共同历史区间少于 3 个交易日")
+    if not np.isfinite(prices.to_numpy()).all() or (prices <= 0).any().any():
+        raise BacktestError("行情价格包含非正数或无效值")
+    if not np.isfinite(benchmark_prices.to_numpy()).all() or (benchmark_prices <= 0).any():
+        raise BacktestError("基准价格包含非正数或无效值")
+
+    raw_weights = pd.Series(target_weights, dtype=float)
+    if not np.all(np.isfinite(raw_weights.to_numpy())) or (raw_weights < -1e-9).any():
+        raise BacktestError("目标权重包含无效值或负数")
+    weights = raw_weights.reindex(columns).fillna(0)
+    if weights.sum() <= 0:
+        raise BacktestError("目标权重合计必须大于 0")
+    weights = weights.clip(lower=0)
+    weights /= weights.sum()
+
+    data_warnings: list[str] = []
+    for column, missing_days in missing_by_asset.items():
+        if missing_days:
+            data_warnings.append(f"{column} 有 {missing_days} 个交易日缺少行情，已按前值填充")
+    if len(prices) < 252:
+        data_warnings.append("有效历史不足 252 个交易日，年化指标参考意义有限")
+    data_quality = {
+        "rows": len(prices),
+        "assets": {
+            column: {
+                "missing_days": missing_by_asset[column],
+                "coverage": float(1 - missing_by_asset[column] / max(len(raw_prices), 1)),
+            }
+            for column in columns
+        },
+        "warnings": data_warnings,
+    }
 
     returns = prices.pct_change(fill_method=None).fillna(0)
     benchmark_nav = benchmark_prices / benchmark_prices.iloc[0]
-    weights = pd.Series(target_weights, dtype=float).reindex(columns).fillna(0)
-    weights /= weights.sum()
     nav_values = [1.0]
     fee_values = [0.0]
     allocation_rows = [weights.copy()]
@@ -105,12 +143,22 @@ def run_backtest(
         current_date = prices.index[position].normalize()
         next_target: pd.Series | None = None
         if current_date in schedule:
-            next_target = pd.Series(schedule[current_date], dtype=float).reindex(columns).fillna(0)
+            raw_target = pd.Series(schedule[current_date], dtype=float)
+            if not np.isfinite(raw_target.to_numpy()).all() or (raw_target < -1e-9).any():
+                raise BacktestError("调仓目标权重包含无效值、负数或合计不大于 0")
+            next_target = raw_target.reindex(columns).fillna(0)
         elif config.rebalance != RebalanceFrequency.NONE and keys[position] != keys[position - 1]:
             next_target = pd.Series(target_weights, dtype=float).reindex(columns).fillna(0)
 
         current_nav = nav_values[-1]
         if next_target is not None:
+            if (
+                not np.isfinite(next_target.to_numpy()).all()
+                or (next_target < -1e-9).any()
+                or next_target.sum() <= 0
+            ):
+                raise BacktestError("调仓目标权重包含无效值、负数或合计不大于 0")
+            next_target = next_target.clip(lower=0)
             next_target /= next_target.sum()
             differences = next_target - weights
             buys = differences.clip(lower=0)
@@ -141,7 +189,7 @@ def run_backtest(
     drawdown = nav / nav.cummax() - 1
     daily_returns = nav.pct_change().fillna(0)
     rolling_vol = daily_returns.rolling(TRADING_DAYS, min_periods=20).std() * np.sqrt(TRADING_DAYS)
-    rolling_return = daily_returns.rolling(TRADING_DAYS, min_periods=20).mean() * TRADING_DAYS
+    rolling_return = np.expm1(np.log1p(daily_returns).rolling(TRADING_DAYS, min_periods=20).sum())
     rolling_sharpe = (rolling_return - config.risk_free_rate) / rolling_vol.replace(0, np.nan)
     allocations = pd.DataFrame(allocation_rows, index=prices.index)
     monthly = nav.resample("ME").last().pct_change().dropna()
@@ -166,6 +214,7 @@ def run_backtest(
     return {
         "effective_start": prices.index[0].strftime("%Y-%m-%d"), "effective_end": prices.index[-1].strftime("%Y-%m-%d"),
         "metrics": metrics, "benchmark_metrics": benchmark_metrics,
+        "data_quality": data_quality, "warnings": data_warnings,
         "performance": [
             {"date": index.strftime("%Y-%m-%d"), "portfolio": _json_number(nav.loc[index]), "benchmark": _json_number(benchmark_nav.loc[index])}
             for index in prices.index

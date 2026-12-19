@@ -9,6 +9,7 @@ import pandas as pd
 
 from ..schemas import (
     AssetType,
+    OptimizationMode,
     OptimizationObjective,
     OptimizationRequest,
     OPTIMIZER_OBJECTIVES,
@@ -23,6 +24,23 @@ from .data_service import MarketDataService
 
 class OptimizationError(ValueError):
     pass
+
+
+class UnsupportedConstraintError(OptimizationError):
+    pass
+
+
+def validate_supported_constraints(request: OptimizationRequest) -> None:
+    if request.family != OptimizerFamily.HRP:
+        return
+    if (
+        abs(request.global_min_weight) > 1e-12
+        or abs(request.global_max_weight - 1) > 1e-12
+        or request.constraints
+    ):
+        raise UnsupportedConstraintError(
+            "HRP 当前不支持权重上下限或冻结约束，请清除约束或切换其他策略。"
+        )
 
 
 FAMILY_OBJECTIVES = OPTIMIZER_OBJECTIVES
@@ -216,6 +234,7 @@ def _solve_once_impl(
     from pypfopt.base_optimizer import BaseConvexOptimizer
     from pypfopt.black_litterman import BlackLittermanModel
 
+    validate_supported_constraints(request)
     if request.objective not in FAMILY_OBJECTIVES[request.family]:
         raise OptimizationError("所选优化目标与策略族不兼容")
     prices = prices.ffill().dropna(how="any")
@@ -226,6 +245,16 @@ def _solve_once_impl(
     else:
         excluded = []
     columns = list(prices.columns)
+    if excluded:
+        excluded_ids = {item["asset_id"] for item in excluded}
+        for constraint in request.constraints:
+            if constraint.asset_id not in excluded_ids:
+                continue
+            if constraint.frozen_weight is not None or (constraint.min_weight is not None and constraint.min_weight > 0):
+                raise OptimizationError(
+                    f"{constraint.asset_id} 因高度相关被剔除，但设置了冻结或最小权重约束。"
+                    "请关闭相关性剔除或放宽该资产约束。"
+                )
     returns = expected_returns.returns_from_prices(prices).dropna(how="any")
     bounds = _bounds(columns, request) if request.family != OptimizerFamily.HRP else [(0, 1)] * len(columns)
     mu = _expected_returns(prices, request, benchmark_prices)
@@ -402,19 +431,30 @@ class OptimizationService:
     def run(self, request: OptimizationRequest, progress=None) -> dict[str, Any]:
         if len(request.positions) > 100:
             raise OptimizationError("单次优化最多支持100项资产")
+        validate_supported_constraints(request)
         prices, benchmark, assets = self.market_data.load_price_matrix(
             request.positions, request.benchmark_id, request.start_date, request.end_date, progress
         )
         prices = prices.ffill()
         asset_types = {asset["id"]: AssetType(asset["asset_type"]) for asset in assets}
         original_weights = {item.asset_id: item.weight for item in request.positions}
-        training_end = pd.Timestamp(request.optimization_date or request.end_date)
+        is_out_of_sample = request.analysis_mode == OptimizationMode.OUT_OF_SAMPLE
+        if is_out_of_sample:
+            if request.optimization_date is not None:
+                training_end = pd.Timestamp(request.optimization_date)
+                date_source = "explicit"
+            else:
+                training_end = pd.Timestamp(request.start_date) + pd.DateOffset(years=request.training_years)
+                date_source = "derived"
+        else:
+            training_end = pd.Timestamp(request.end_date)
+            date_source = "in_sample"
         available_end = prices.index[prices.index <= training_end]
         if available_end.empty:
             raise OptimizationError("优化日期之前没有行情")
         first_cutoff = available_end[-1]
         cutoffs = [first_cutoff]
-        if request.optimization_date and request.reoptimize != "ONCE":
+        if is_out_of_sample and request.reoptimize != "ONCE":
             future = prices.index[prices.index > first_cutoff]
             periods = future.to_period("Q" if request.reoptimize == "QUARTERLY" else "Y")
             for period in periods.unique():
@@ -433,13 +473,13 @@ class OptimizationService:
                 progress(45 + int(35 * (index + 1) / len(cutoffs)), f"正在求解第 {index + 1}/{len(cutoffs)} 个训练窗口")
             solution = solve_once(
                 training_prices, training_benchmark, request, assets, previous_weights=previous,
-                historical=bool(request.optimization_date),
+                historical=is_out_of_sample,
             )
             solutions.append((cutoff, solution))
             previous = solution.weights
 
         latest = solutions[-1][1]
-        if request.optimization_date:
+        if is_out_of_sample:
             out_of_sample_dates = prices.index[prices.index > first_cutoff]
             if len(out_of_sample_dates) < 3:
                 raise OptimizationError("优化日期之后的样本外数据不足")
@@ -474,6 +514,27 @@ class OptimizationService:
             key: optimized_result["metrics"].get(key, 0) - original_result["metrics"].get(key, 0)
             for key in ("cagr", "volatility", "sharpe", "sortino", "max_drawdown")
         }
+        first_window_start = first_cutoff - pd.DateOffset(years=request.training_years)
+        initial_training_dates = prices.index[prices.index > first_window_start]
+        training_start = initial_training_dates[0] if len(initial_training_dates) else first_cutoff
+        data_use = {
+            "mode": mode,
+            "date_source": date_source,
+            "training_start": training_start.strftime("%Y-%m-%d"),
+            "training_end": first_cutoff.strftime("%Y-%m-%d"),
+            "evaluation_start": analysis_prices.index[0].strftime("%Y-%m-%d"),
+            "evaluation_end": analysis_prices.index[-1].strftime("%Y-%m-%d"),
+        }
+        warnings: list[str] = []
+        if not is_out_of_sample:
+            warnings.append("当前为样本内分析：训练与评估使用重叠数据，结果可能高估策略表现")
+        else:
+            if date_source == "derived":
+                warnings.append("未指定首次优化日期，已按分析开始日期加训练窗口自动推导样本外起点")
+            if len(analysis_prices) < 252:
+                warnings.append("样本外区间不足 252 个交易日，结果稳定性有限")
+        if len(solutions) > 1:
+            warnings.append(f"本次共执行 {len(solutions)} 个训练窗口的滚动再优化")
         return {
             "mode": mode, "family": request.family.value, "objective": request.objective.value,
             "weights": latest.weights, "expected": {
@@ -485,4 +546,5 @@ class OptimizationService:
                 {"date": cutoff.strftime("%Y-%m-%d"), "weights": solution.weights} for cutoff, solution in solutions
             ],
             "original": original_result, "optimized": optimized_result, "improvements": improvements,
+            "data_use": data_use, "warnings": warnings,
         }

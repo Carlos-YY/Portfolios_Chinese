@@ -5,49 +5,124 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
-from .database import create_database
+from .database import DatabaseValidationError, PortfolioConflictError, create_database
 from .schemas import (
     AssetType,
     BacktestRequest,
     OptimizationRequest,
     Portfolio,
     PortfolioCreate,
+    PortfolioUpdate,
     SaveOptimizationRequest,
 )
 from .services.backtest import BacktestConfig, run_backtest
 from .services.data_service import MarketDataService
-from .services.jobs import JobManager
-from .services.optimizer import FAMILY_OBJECTIVES, OptimizationService
+from .services.jobs import JobManager, JobQueueFull
+from .services.optimizer import (
+    FAMILY_OBJECTIVES,
+    OptimizationService,
+    UnsupportedConstraintError,
+    validate_supported_constraints,
+)
+
+
+class EmptyOptimizationResultError(ValueError):
+    pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 settings.ensure_directories()
 database = create_database(settings.database_path)
 market_data = MarketDataService(database, settings.prices_dir)
 optimizer = OptimizationService(market_data)
-jobs = JobManager(database, settings.results_dir, settings.max_job_workers)
+jobs = JobManager(
+    database,
+    settings.results_dir,
+    settings.max_job_workers,
+    max_pending_jobs=settings.max_pending_jobs,
+)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    database.recover_interrupted_jobs()
     if settings.auto_refresh_assets and database.asset_count() == 0:
         jobs.submit("ASSET_REFRESH", {}, lambda progress: market_data.refresh_assets(progress), "同步资产")
-    yield
+    try:
+        yield
+    finally:
+        jobs.shutdown()
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+
+@app.middleware("http")
+async def optional_api_key(request: Request, call_next):
+    if (
+        settings.api_key
+        and request.url.path.startswith("/api")
+        and request.url.path != "/api/health"
+        and request.headers.get("X-API-Key") != settings.api_key
+    ):
+        return JSONResponse(status_code=401, content={"detail": "需要有效的 API Key", "code": "UNAUTHORIZED"})
+    return await call_next(request)
+
+
+@app.exception_handler(DatabaseValidationError)
+async def database_validation_error(_: Request, exc: DatabaseValidationError):
+    return JSONResponse(status_code=422, content={"detail": str(exc), "code": "VALIDATION_ERROR"})
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(_: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content=jsonable_encoder({"detail": exc.errors(), "code": "VALIDATION_ERROR"}),
+    )
+
+
+@app.exception_handler(UnsupportedConstraintError)
+async def unsupported_constraint(_: Request, exc: UnsupportedConstraintError):
+    return JSONResponse(status_code=422, content={"detail": str(exc), "code": "UNSUPPORTED_CONSTRAINT"})
+
+
+@app.exception_handler(EmptyOptimizationResultError)
+async def empty_optimization_result(_: Request, exc: EmptyOptimizationResultError):
+    return JSONResponse(status_code=422, content={"detail": str(exc), "code": "EMPTY_OPTIMIZATION_RESULT"})
+
+
+@app.exception_handler(HTTPException)
+async def http_error(_: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail, "code": f"HTTP_{exc.status_code}"},
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(PortfolioConflictError)
+async def portfolio_conflict(_: Request, exc: PortfolioConflictError):
+    return JSONResponse(status_code=409, content={"detail": str(exc), "code": "CONFLICT"})
+
+
+@app.exception_handler(JobQueueFull)
+async def job_queue_full(_: Request, exc: JobQueueFull):
+    return JSONResponse(status_code=429, content={"detail": str(exc), "code": "QUEUE_FULL"})
 
 
 @app.get("/api/health")
@@ -93,10 +168,10 @@ def create_portfolio(payload: PortfolioCreate) -> Portfolio:
 
 
 @app.put("/api/portfolios/{portfolio_id}", response_model=Portfolio)
-def update_portfolio(portfolio_id: str, payload: PortfolioCreate) -> Portfolio:
+def update_portfolio(portfolio_id: str, payload: PortfolioUpdate) -> Portfolio:
     if not database.get_portfolio(portfolio_id):
         raise HTTPException(404, "组合不存在")
-    return database.save_portfolio(payload, portfolio_id)
+    return database.save_portfolio(payload, portfolio_id, expected_version=payload.expected_version)
 
 
 @app.delete("/api/portfolios/{portfolio_id}", status_code=204)
@@ -132,6 +207,7 @@ def optimizer_options() -> dict[str, list[str]]:
 
 @app.post("/api/optimizations", status_code=202)
 def create_optimization(request: OptimizationRequest) -> dict[str, str]:
+    validate_supported_constraints(request)
     title = f"{request.family.value} · {request.objective.value}"
     job_id = jobs.submit(
         "OPTIMIZATION", request.model_dump(mode="json"), lambda progress: optimizer.run(request, progress), title
@@ -142,7 +218,7 @@ def create_optimization(request: OptimizationRequest) -> dict[str, str]:
 @app.post("/api/optimizations/{job_id}/save", response_model=Portfolio, status_code=201)
 def save_optimization(job_id: str, payload: SaveOptimizationRequest) -> Portfolio:
     job = jobs.get(job_id)
-    if not job or job["status"] != "COMPLETED" or not job["result"]:
+    if not job or job["kind"] != "OPTIMIZATION" or job["status"] != "COMPLETED" or not job["result"]:
         raise HTTPException(404, "优化结果不存在")
     weights = job["result"].get("weights", {})
     positions = []
@@ -155,15 +231,31 @@ def save_optimization(job_id: str, payload: SaveOptimizationRequest) -> Portfoli
                 "asset_id": asset_id, "code": asset["code"], "name": asset["name"],
                 "asset_type": asset["asset_type"], "weight": weight,
             })
+    total_weight = sum(item["weight"] for item in positions)
+    if total_weight <= 1e-12:
+        raise EmptyOptimizationResultError("优化结果没有可保存的有效权重")
+    for item in positions:
+        item["weight"] /= total_weight
     return database.save_portfolio(PortfolioCreate(name=payload.name, positions=positions))
 
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str) -> dict[str, object]:
-    job = jobs.get(job_id)
+def get_job(job_id: str, include_result: bool = True) -> dict[str, object]:
+    job = jobs.get(job_id, include_result=include_result)
     if not job:
         raise HTTPException(404, "任务不存在")
     return job
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict[str, object]:
+    job = jobs.get(job_id, include_result=False)
+    if not job:
+        raise HTTPException(404, "任务不存在")
+    cancelled = jobs.cancel(job_id)
+    if not cancelled:
+        raise HTTPException(409, "任务已结束，无法取消")
+    return {"cancelled": True, "job_id": job_id}
 
 
 @app.get("/api/runs")
@@ -185,7 +277,8 @@ if settings.frontend_dist.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa(full_path: str):
-        candidate = settings.frontend_dist / full_path
-        if full_path and candidate.is_file() and settings.frontend_dist in candidate.parents:
+        dist = settings.frontend_dist.resolve()
+        candidate = (dist / full_path).resolve()
+        if full_path and candidate.is_file() and candidate.is_relative_to(dist):
             return FileResponse(candidate)
-        return FileResponse(settings.frontend_dist / "index.html")
+        return FileResponse(dist / "index.html")

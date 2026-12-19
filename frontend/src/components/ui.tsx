@@ -63,10 +63,9 @@ export function EmptyState({ icon, title, detail, action }: { icon: ReactNode; t
 
 export function JobProgress({ progress, message }: { progress: number; message?: string }) {
   return (
-    <div className="job-progress" aria-live="polite">
+    <div className="job-progress" aria-live="polite" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress} aria-label={message || "任务进度"}>
       <div><span>{message || "正在计算"}</span><strong>{progress}%</strong></div>
       <div className="progress-track"><i style={{ width: `${progress}%` }} /></div>
     </div>
   );
 }
-
