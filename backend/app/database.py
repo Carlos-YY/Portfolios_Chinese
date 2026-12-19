@@ -12,6 +12,14 @@ from typing import Any, Iterator
 from .schemas import Asset, AssetType, Portfolio, PortfolioCreate
 
 
+class DatabaseValidationError(ValueError):
+    pass
+
+
+class PortfolioConflictError(ValueError):
+    pass
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -49,6 +57,7 @@ class Database:
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     positions_json TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -75,7 +84,19 @@ class Database:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(job_id) REFERENCES jobs(id)
                 );
+
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );
                 """
+            )
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(portfolios)").fetchall()}
+            if "version" not in columns:
+                connection.execute("ALTER TABLE portfolios ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+            connection.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)",
+                (datetime.now(UTC).isoformat(),),
             )
         self.upsert_assets(
             [
@@ -146,6 +167,23 @@ class Database:
         with self.connect() as connection:
             return int(connection.execute("SELECT COUNT(*) FROM assets WHERE active=1 AND asset_type != 'INDEX'").fetchone()[0])
 
+    def active_job_count(self) -> int:
+        with self.connect() as connection:
+            return int(connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status IN ('PENDING', 'RUNNING')"
+            ).fetchone()[0])
+
+    def recover_interrupted_jobs(self) -> int:
+        now = datetime.now(UTC).isoformat()
+        with self._lock, self.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE jobs SET status='ABANDONED', progress=100, "
+                "message='服务重启，任务已中断，请重新提交', updated_at=? "
+                "WHERE status IN ('PENDING', 'RUNNING')",
+                (now,),
+            )
+        return cursor.rowcount
+
     @staticmethod
     def _asset_row(row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -164,20 +202,47 @@ class Database:
             row = connection.execute("SELECT * FROM portfolios WHERE id=?", (portfolio_id,)).fetchone()
         return self._portfolio_row(row) if row else None
 
-    def save_portfolio(self, payload: PortfolioCreate, portfolio_id: str | None = None) -> Portfolio:
+    def save_portfolio(
+        self,
+        payload: PortfolioCreate,
+        portfolio_id: str | None = None,
+        expected_version: int | None = None,
+    ) -> Portfolio:
         now = datetime.now(UTC).isoformat()
         portfolio_id = portfolio_id or str(uuid.uuid4())
-        existing = self.get_portfolio(portfolio_id)
-        created_at = existing.created_at.isoformat() if existing else now
+        validated_positions = []
+        for item in payload.positions:
+            asset = self.get_asset(item.asset_id)
+            if not asset or not asset.get("active", True):
+                raise DatabaseValidationError(f"资产 {item.asset_id} 不存在或已停用")
+            validated_positions.append({
+                "asset_id": item.asset_id,
+                "code": asset["code"],
+                "name": asset["name"],
+                "asset_type": asset["asset_type"],
+                "weight": item.weight,
+            })
+        payload = PortfolioCreate(name=payload.name, positions=validated_positions)
         positions_json = json.dumps([item.model_dump(mode="json") for item in payload.positions], ensure_ascii=False)
         with self._lock, self.connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO portfolios(id, name, positions_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET name=excluded.name, positions_json=excluded.positions_json, updated_at=excluded.updated_at
-                """,
-                (portfolio_id, payload.name, positions_json, created_at, now),
-            )
+            row = connection.execute(
+                "SELECT version FROM portfolios WHERE id=?", (portfolio_id,)
+            ).fetchone()
+            if row:
+                if expected_version is not None and row["version"] != expected_version:
+                    raise PortfolioConflictError("组合已被其他操作修改，请刷新后重试")
+                connection.execute(
+                    "UPDATE portfolios SET name=?, positions_json=?, version=version+1, updated_at=? WHERE id=?",
+                    (payload.name, positions_json, now, portfolio_id),
+                )
+            else:
+                if expected_version is not None:
+                    raise PortfolioConflictError("组合已被删除或不存在，请刷新后重试")
+                connection.execute(
+                    "INSERT INTO portfolios(id, name, positions_json, version, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, ?, ?)",
+                    (portfolio_id, payload.name, positions_json, now, now),
+                )
         result = self.get_portfolio(portfolio_id)
         assert result is not None
         return result
@@ -190,7 +255,7 @@ class Database:
     @staticmethod
     def _portfolio_row(row: sqlite3.Row) -> Portfolio:
         return Portfolio(
-            id=row["id"], name=row["name"], positions=json.loads(row["positions_json"]),
+            id=row["id"], name=row["name"], positions=json.loads(row["positions_json"]), version=row["version"],
             created_at=row["created_at"], updated_at=row["updated_at"],
         )
 
@@ -204,13 +269,26 @@ class Database:
             )
         return job_id
 
-    def update_job(self, job_id: str, **changes: Any) -> None:
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        expected_statuses: tuple[str, ...] | None = None,
+        **changes: Any,
+    ) -> bool:
         allowed = {"status", "progress", "message", "result_path"}
         updates = {key: value for key, value in changes.items() if key in allowed}
         updates["updated_at"] = datetime.now(UTC).isoformat()
-        sql = ", ".join(f"{key}=?" for key in updates)
+        assignments = ", ".join(f"{key}=?" for key in updates)
+        sql = f"UPDATE jobs SET {assignments} WHERE id=?"
+        values: list[Any] = [*updates.values(), job_id]
+        if expected_statuses is not None:
+            placeholders = ",".join("?" for _ in expected_statuses)
+            sql += f" AND status IN ({placeholders})"
+            values.extend(expected_statuses)
         with self._lock, self.connect() as connection:
-            connection.execute(f"UPDATE jobs SET {sql} WHERE id=?", (*updates.values(), job_id))
+            cursor = connection.execute(sql, values)
+        return cursor.rowcount > 0
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.connect() as connection:

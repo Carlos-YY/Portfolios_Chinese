@@ -44,3 +44,14 @@ test("confirms before deleting a saved portfolio", async () => {
   expect(fetchMock).toHaveBeenCalledWith("/api/portfolios/portfolio-1", expect.objectContaining({ method: "DELETE" }));
   expect(screen.getByText("已删除“测试组合”")).toHaveClass("success");
 });
+
+test("validates portfolio name before saving", () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  render(<PortfolioEditor positions={savedPortfolio.positions} onChange={() => undefined} name="   " onNameChange={() => undefined} saved={[]} activeId={null} onSelect={() => undefined} onCreateNew={() => undefined} onSaved={() => undefined} onDeleted={() => undefined} />);
+
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+  expect(screen.getByRole("alert")).toHaveTextContent("请填写组合名称");
+  expect(fetchMock).not.toHaveBeenCalled();
+});

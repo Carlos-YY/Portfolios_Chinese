@@ -21,6 +21,7 @@ export interface Portfolio {
   id: string;
   name: string;
   positions: Position[];
+  version?: number;
   created_at: string;
   updated_at: string;
 }
@@ -50,6 +51,12 @@ export interface BacktestResult {
   yearly_returns: Array<{ year: number; return: number }>;
   contributions: Array<{ asset_id: string; contribution: number }>;
   correlation: Record<string, Record<string, number>>;
+  data_quality?: {
+    rows: number;
+    assets: Record<string, { missing_days: number; coverage: number }>;
+    warnings: string[];
+  };
+  warnings?: string[];
 }
 
 export interface OptimizationResult {
@@ -65,22 +72,90 @@ export interface OptimizationResult {
     prior_mode?: string;
     prior_returns?: Record<string, number>;
     posterior_returns?: Record<string, number>;
+    views?: Record<string, number>;
+    view_confidences?: Record<string, number>;
     tracking_error?: number;
   };
   weight_history: Array<{ date: string; weights: Record<string, number> }>;
   original: BacktestResult;
   optimized: BacktestResult;
   improvements: Record<string, number>;
+  data_use?: {
+    mode: string;
+    date_source: string;
+    training_start: string;
+    training_end: string;
+    evaluation_start: string;
+    evaluation_end: string;
+  };
+  warnings?: string[];
 }
 
 export interface Job<T = unknown> {
   id: string;
   kind: string;
-  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+  status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED";
   progress: number;
   message?: string;
   result?: T;
   request?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export interface FeeRequest {
+  enabled: boolean;
+  commission_bps: number;
+  stamp_duty_bps: number;
+  slippage_bps: number;
+}
+
+export interface BacktestRequest {
+  positions: Position[];
+  start_date: string;
+  end_date: string;
+  initial_capital: number;
+  rebalance: string;
+  benchmark_id: string;
+  risk_free_rate: number;
+  fees: FeeRequest;
+}
+
+export interface OptimizationRequest extends BacktestRequest {
+  family: string;
+  objective: string;
+  return_estimator: string;
+  risk_estimator: string;
+  ema_span: number;
+  exp_cov_span: number;
+  training_years: number;
+  optimization_date: string | null;
+  reoptimize: string;
+  analysis_mode?: "OUT_OF_SAMPLE" | "IN_SAMPLE";
+  target_return: number | null;
+  target_risk: number | null;
+  risk_aversion: number;
+  tail_confidence: number;
+  global_min_weight: number;
+  global_max_weight: number;
+  constraints: Array<{
+    asset_id: string;
+    min_weight: number | null;
+    max_weight: number | null;
+    frozen_weight: number | null;
+  }>;
+  drop_correlated: boolean;
+  hrp_linkage: string;
+  bl_prior: string;
+  bl_views: Array<{ asset_id: string; expected_return: number; confidence: number }>;
+  secondary: { l2_gamma: number; turnover_penalty: number };
+}
+
+export interface RunSummary {
+  id: string;
+  job_id: string;
+  kind: string;
+  title: string;
+  summary: Record<string, number>;
+  created_at: string;
 }

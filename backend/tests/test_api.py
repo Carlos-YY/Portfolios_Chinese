@@ -1,7 +1,9 @@
+import json
 import time
 from datetime import date
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from app import main
@@ -56,15 +58,29 @@ def test_portfolio_and_async_backtest_contract(tmp_path, monkeypatch):
     with TestClient(main.app) as client:
         assert client.get("/api/health").json() == {"status": "ok", "assets": 2}
 
+        monkeypatch.setattr(main.settings, "api_key", "test-key")
+        assert client.get("/api/portfolios").status_code == 401
+        assert client.get("/api/portfolios", headers={"X-API-Key": "test-key"}).status_code == 200
+        monkeypatch.setattr(main.settings, "api_key", None)
+
         created = client.post("/api/portfolios", json=_portfolio_payload())
         assert created.status_code == 201
         portfolio_id = created.json()["id"]
         assert client.get("/api/portfolios").json()[0]["name"] == "测试组合"
-        assert client.put(f"/api/portfolios/{portfolio_id}", json=_portfolio_payload("更新组合")).json()["name"] == "更新组合"
+        update_payload = _portfolio_payload("更新组合")
+        update_payload["expected_version"] = created.json()["version"]
+        assert client.put(f"/api/portfolios/{portfolio_id}", json=update_payload).json()["name"] == "更新组合"
+        assert client.put(f"/api/portfolios/{portfolio_id}", json=_portfolio_payload("缺少版本")).status_code == 422
 
         invalid = _portfolio_payload()
         invalid["positions"][0]["weight"] = 0.7
         assert client.post("/api/portfolios", json=invalid).status_code == 422
+
+        ghost = _portfolio_payload("幽灵组合")
+        ghost["positions"][0]["asset_id"] = "A_STOCK:999999"
+        ghost_response = client.post("/api/portfolios", json=ghost)
+        assert ghost_response.status_code == 422
+        assert ghost_response.json()["code"] == "VALIDATION_ERROR"
 
         backtest = client.post("/api/backtests", json={
             "positions": _portfolio_payload()["positions"],
@@ -93,5 +109,35 @@ def test_portfolio_and_async_backtest_contract(tmp_path, monkeypatch):
             "family": "HRP", "objective": "MAX_SHARPE",
         })
         assert incompatible.status_code == 422
+
+        hrp = client.post("/api/optimizations", json={
+            "positions": _portfolio_payload()["positions"],
+            "start_date": "2019-01-02", "end_date": "2022-12-01",
+            "family": "HRP", "objective": "HRP", "training_years": 3,
+            "global_min_weight": 0.1,
+        })
+        assert hrp.status_code == 422
+        assert hrp.json()["code"] == "UNSUPPORTED_CONSTRAINT"
+
+        normalize_job = database.create_job("OPTIMIZATION", {})
+        normalize_path = tmp_path / "results" / f"{normalize_job}.json"
+        normalize_path.write_text(json.dumps({"weights": {
+            "A_STOCK:000001": 0.6, "ETF:510300": 0.0000001,
+        }}), encoding="utf-8")
+        database.update_job(normalize_job, status="COMPLETED", result_path=str(normalize_path))
+        normalized = client.post(f"/api/optimizations/{normalize_job}/save", json={"name": "归一化组合"})
+        assert normalized.status_code == 201
+        assert sum(item["weight"] for item in normalized.json()["positions"]) == pytest.approx(1)
+
+        empty_job = database.create_job("OPTIMIZATION", {})
+        empty_path = tmp_path / "results" / f"{empty_job}.json"
+        empty_path.write_text(json.dumps({"weights": {
+            "A_STOCK:000001": 0.0000001, "ETF:510300": 0.00000005,
+        }}), encoding="utf-8")
+        database.update_job(empty_job, status="COMPLETED", result_path=str(empty_path))
+        empty = client.post(f"/api/optimizations/{empty_job}/save", json={"name": "空结果"})
+        assert empty.status_code == 422
+        assert empty.json()["code"] == "EMPTY_OPTIMIZATION_RESULT"
+        assert client.get("/api/jobs/not-found").json()["code"] == "HTTP_404"
 
     jobs.executor.shutdown(wait=True)

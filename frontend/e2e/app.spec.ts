@@ -31,7 +31,7 @@ const optimizationResult = {
   weights: { "A_STOCK:000001": 0.35, "ETF:510300": 0.65 },
   expected: { return: 0.11, risk: 0.13, ratio: 0.7 }, excluded: [],
   frontier: [{ risk: 0.11, return: 0.07 }, { risk: 0.13, return: 0.11 }, { risk: 0.17, return: 0.15 }], clusters: [],
-  model_detail: { prior_mode: "equal", prior_returns: { "A_STOCK:000001": 0.05, "ETF:510300": 0.05 }, posterior_returns: { "A_STOCK:000001": 0.08, "ETF:510300": 0.1 } },
+  model_detail: { prior_mode: "equal", prior_returns: { "A_STOCK:000001": 0.05, "ETF:510300": 0.05 }, posterior_returns: { "A_STOCK:000001": 0.08, "ETF:510300": 0.1 }, views: { "A_STOCK:000001": 0.09 } },
   weight_history: [{ date: "2024-01-31", weights: { "A_STOCK:000001": 0.35, "ETF:510300": 0.65 } }],
   original: backtest(0.7), optimized: backtest(1), improvements: { cagr: 0.03, volatility: -0.01, sharpe: 0.2, sortino: 0.25, max_drawdown: 0.02 },
 };
@@ -62,7 +62,7 @@ test("创建组合并完成多策略优化、错误恢复和保存", async ({ pa
   await page.goto("/");
   for (const query of ["000001", "510300"]) {
     await page.getByLabel("搜索资产").fill(query);
-    await page.getByRole("button", { name: query === "000001" ? /平安银行/ : /沪深300ETF/ }).click();
+    await page.getByRole("option", { name: query === "000001" ? /平安银行/ : /沪深300ETF/ }).click();
   }
   await page.getByRole("button", { name: "保存", exact: true }).click();
   await expect(page.getByText("组合已保存")).toBeVisible();
@@ -73,7 +73,16 @@ test("创建组合并完成多策略优化、错误恢复和保存", async ({ pa
     await expect(page.getByRole("option", { name: label })).toBeVisible();
   }
   await page.getByRole("option", { name: "Black-Litterman" }).click();
-  await expect(page.getByText("资产观点")).toBeVisible();
+  await expect(page.getByText("资产观点", { exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "观点输入" })).toBeVisible();
+  await page.getByRole("button", { name: "应用观点" }).click();
+  await page.getByRole("button", { name: "开始优化" }).click();
+  await expect(page.getByText("Black-Litterman 至少需要启用一个资产观点")).toBeVisible();
+  await page.getByRole("button", { name: "输入观点" }).click();
+  await page.getByLabel("启用平安银行观点").check();
+  await page.getByLabel("平安银行预期年化收益").fill("9");
+  await page.getByLabel("平安银行置信度").fill("70");
+  await page.getByRole("button", { name: "应用观点" }).click();
   await page.getByLabel("滚动再优化").click();
   await page.getByRole("option", { name: "每年" }).click();
 

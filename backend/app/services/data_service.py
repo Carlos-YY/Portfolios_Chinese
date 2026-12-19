@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
+import random
+import threading
 import time
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ..database import Database
@@ -58,6 +63,24 @@ class MarketDataService:
     def __init__(self, database: Database, prices_dir: Path):
         self.database = database
         self.prices_dir = prices_dir
+        self._cache_locks: dict[str, threading.Lock] = {}
+        self._cache_locks_guard = threading.Lock()
+
+    def _cache_lock(self, path: Path) -> threading.Lock:
+        key = str(path.resolve())
+        with self._cache_locks_guard:
+            return self._cache_locks.setdefault(key, threading.Lock())
+
+    @staticmethod
+    def _atomic_write_parquet(frame: pd.DataFrame, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            frame.to_parquet(temporary, index=False)
+            os.replace(temporary, path)
+        finally:
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _akshare():
@@ -79,7 +102,7 @@ class MarketDataService:
                 except Exception as exc:  # AKShare wraps several network clients.
                     last_error = exc
                     if attempt < 2:
-                        time.sleep(0.6 * (2**attempt))
+                        time.sleep(0.6 * (2**attempt) + random.uniform(0, 0.2))
             errors.append(f"{provider}: {last_error}")
         raise MarketDataError("；".join(errors))
 
@@ -145,26 +168,63 @@ class MarketDataService:
         if not asset:
             raise MarketDataError(f"找不到资产 {asset_id}")
         path = self._cache_path(asset)
-        cached = pd.read_parquet(path) if path.exists() else pd.DataFrame()
-        if not cached.empty:
-            cached["date"] = pd.to_datetime(cached["date"])
-            covers = cached["date"].min().date() <= start and cached["date"].max().date() >= end
-            if covers and not force:
-                return self._slice(cached, start, end)
-
-        frame = self._fetch_history(asset, start, end)
-        if frame.empty:
+        with self._cache_lock(path):
+            cached = pd.DataFrame()
+            if path.exists():
+                try:
+                    cached = pd.read_parquet(path)
+                except Exception as exc:  # A partially written or externally corrupted cache.
+                    logger.warning("Cache for %s is unreadable: %s", asset_id, exc)
+                    corrupted = path.with_suffix(f".corrupt-{int(time.time())}.parquet")
+                    try:
+                        path.replace(corrupted)
+                    except OSError:
+                        path.unlink(missing_ok=True)
             if not cached.empty:
-                fallback = self._slice(cached, start, end)
-                if not fallback.empty:
-                    return fallback
-            raise MarketDataError(f"{asset['name']} 在所选日期内没有行情")
+                cached["date"] = pd.to_datetime(cached["date"])
+                covers = cached["date"].min().date() <= start and cached["date"].max().date() >= end
+                if covers and not force:
+                    return self._slice(cached, start, end)
 
-        combined = pd.concat([cached, frame], ignore_index=True) if not cached.empty else frame
-        combined["date"] = pd.to_datetime(combined["date"])
-        combined = combined.sort_values("date").drop_duplicates("date", keep="last")
-        combined.to_parquet(path, index=False)
-        return self._slice(combined, start, end)
+            frame, provider = self._fetch_history(asset, start, end)
+            if frame.empty:
+                if not cached.empty:
+                    fallback = self._slice(cached, start, end)
+                    if not fallback.empty:
+                        return fallback
+                raise MarketDataError(f"{asset['name']} 在所选日期内没有行情")
+
+            # Sina's fund endpoint does not accept a date range. Clip immediately
+            # so requested windows and the local cache stay bounded.
+            frame = frame.copy()
+            frame["date"] = pd.to_datetime(frame["date"])
+            frame = frame.loc[(frame["date"].dt.date >= start) & (frame["date"].dt.date <= end)]
+            if frame.empty:
+                raise MarketDataError(f"{asset['name']} 在所选日期内没有行情")
+            combined = pd.concat([cached, frame], ignore_index=True) if not cached.empty else frame
+            combined["date"] = pd.to_datetime(combined["date"])
+            combined = combined.sort_values("date").drop_duplicates("date", keep="last")
+            self._atomic_write_parquet(combined, path)
+            metadata_path = path.with_suffix(".meta.json")
+            metadata = json.dumps({
+                "asset_id": asset_id,
+                "provider": provider,
+                "adjust": "hfq",
+                "fetched_at": datetime.now(UTC).isoformat(),
+                "rows": int(len(combined)),
+                "start": combined["date"].min().strftime("%Y-%m-%d"),
+                "end": combined["date"].max().strftime("%Y-%m-%d"),
+            }, ensure_ascii=False)
+            temporary_metadata = metadata_path.with_name(
+                f".{metadata_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            try:
+                temporary_metadata.write_text(metadata, encoding="utf-8")
+                os.replace(temporary_metadata, metadata_path)
+            finally:
+                if temporary_metadata.exists():
+                    temporary_metadata.unlink(missing_ok=True)
+            return self._slice(combined, start, end)
 
     @staticmethod
     def _slice(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
@@ -172,7 +232,7 @@ class MarketDataService:
         mask = (dates.dt.date >= start) & (dates.dt.date <= end)
         return frame.loc[mask].sort_values("date").reset_index(drop=True)
 
-    def _fetch_history(self, asset: dict[str, Any], start: date, end: date) -> pd.DataFrame:
+    def _fetch_history(self, asset: dict[str, Any], start: date, end: date) -> tuple[pd.DataFrame, str]:
         ak = self._akshare()
         symbol = _market_symbol(asset)
         start_date = start.strftime("%Y%m%d")
@@ -185,7 +245,7 @@ class MarketDataService:
             normalized = self.normalize_history(raw)
             if normalized.empty:
                 raise MarketDataError("腾讯返回空行情")
-            return normalized
+            return normalized, "tencent"
         except Exception as exc:
             errors.append(f"腾讯: {exc}")
 
@@ -203,7 +263,7 @@ class MarketDataService:
             normalized = self.normalize_history(raw)
             if normalized.empty:
                 raise MarketDataError("新浪返回空行情")
-            return normalized
+            return normalized, "sina"
         except Exception as exc:
             errors.append(f"新浪: {exc}")
             raise MarketDataError(f"{asset['name']} 行情下载失败；{'；'.join(errors)}") from exc
@@ -229,7 +289,13 @@ class MarketDataService:
         frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
         for column in frame.columns[1:]:
             frame[column] = pd.to_numeric(frame[column], errors="coerce")
-        return frame.dropna(subset=["date", "close"]).sort_values("date").drop_duplicates("date", keep="last")
+        normalized = frame.dropna(subset=["date", "close"]).sort_values("date").drop_duplicates("date", keep="last")
+        if not normalized.empty and (
+            not np.isfinite(normalized["close"].to_numpy()).all()
+            or (normalized["close"] <= 0).any()
+        ):
+            raise MarketDataError("行情包含非正或无效收盘价")
+        return normalized
 
     def load_price_matrix(
         self,

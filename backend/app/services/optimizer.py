@@ -9,6 +9,7 @@ import pandas as pd
 
 from ..schemas import (
     AssetType,
+    OptimizationMode,
     OptimizationObjective,
     OptimizationRequest,
     OPTIMIZER_OBJECTIVES,
@@ -23,6 +24,23 @@ from .data_service import MarketDataService
 
 class OptimizationError(ValueError):
     pass
+
+
+class UnsupportedConstraintError(OptimizationError):
+    pass
+
+
+def validate_supported_constraints(request: OptimizationRequest) -> None:
+    if request.family != OptimizerFamily.HRP:
+        return
+    if (
+        abs(request.global_min_weight) > 1e-12
+        or abs(request.global_max_weight - 1) > 1e-12
+        or request.constraints
+    ):
+        raise UnsupportedConstraintError(
+            "HRP 当前不支持权重上下限或冻结约束，请清除约束或切换其他策略。"
+        )
 
 
 FAMILY_OBJECTIVES = OPTIMIZER_OBJECTIVES
@@ -116,6 +134,60 @@ def _bounds(columns: list[str], request: OptimizationRequest) -> list[tuple[floa
     return bounds
 
 
+def _format_rate(value: float) -> str:
+    return f"{value * 100:.2f}%"
+
+
+def _max_feasible_return(mu: pd.Series, bounds: list[tuple[float, float]]) -> float:
+    expected = mu.astype(float).to_numpy()
+    if not np.all(np.isfinite(expected)):
+        raise OptimizationError("预期收益包含无效值，无法进行目标收益优化")
+    lower = np.array([item[0] for item in bounds], dtype=float)
+    upper = np.array([item[1] for item in bounds], dtype=float)
+    weights = lower.copy()
+    remaining = 1 - float(lower.sum())
+    for index in np.argsort(-expected):
+        if remaining <= 1e-12:
+            break
+        allocation = min(float(upper[index] - lower[index]), remaining)
+        if allocation > 0:
+            weights[index] += allocation
+            remaining -= allocation
+    return float(weights @ expected)
+
+
+def _ensure_target_return_feasible(mu: pd.Series, bounds: list[tuple[float, float]], request: OptimizationRequest) -> None:
+    if request.objective != OptimizationObjective.TARGET_RETURN or request.target_return is None:
+        return
+    max_return = _max_feasible_return(mu, bounds)
+    if request.target_return > max_return + 1e-8:
+        raise OptimizationError(
+            f"目标年化收益 {_format_rate(request.target_return)} 超过当前权重约束下最高可达预期收益 "
+            f"{_format_rate(max_return)}。请降低目标收益，或放宽单项最大权重/冻结权重约束。"
+        )
+
+
+def _translated_optimizer_error(exc: Exception, request: OptimizationRequest) -> OptimizationError | None:
+    message = str(exc)
+    if "target_return must be lower than the largest expected return" in message:
+        return OptimizationError(
+            f"目标年化收益 {_format_rate(request.target_return or 0)} 高于训练窗口内资产可支持的最高预期收益。"
+            "请降低目标收益，或调整预期收益模型和训练窗口。"
+        )
+    if "target_return should be a positive float" in message:
+        return OptimizationError("目标年化收益必须大于或等于 0%。")
+    if "infeasible" in message.lower() or "Please check your objectives/constraints" in message:
+        if request.objective == OptimizationObjective.TARGET_RETURN:
+            return OptimizationError(
+                "目标收益优化不可行：求解器无法在当前目标收益、权重上下限、冻结权重和二级目标约束下找到组合。"
+                "请降低目标年化收益，或放宽单项最大权重/冻结权重约束。"
+            )
+        return OptimizationError(
+            "优化约束不可行：求解器无法在当前目标和权重约束下找到组合。请放宽权重上下限、冻结权重或切换优化目标。"
+        )
+    return None
+
+
 def _add_secondary(optimizer: Any, request: OptimizationRequest, columns: list[str], previous: dict[str, float] | None) -> None:
     from pypfopt import objective_functions
 
@@ -149,7 +221,7 @@ def _solve_efficient_frontier(optimizer: Any, request: OptimizationRequest) -> d
     raise OptimizationError("所选目标不适用于均值优化")
 
 
-def solve_once(
+def _solve_once_impl(
     prices: pd.DataFrame,
     benchmark_prices: pd.Series,
     request: OptimizationRequest,
@@ -162,6 +234,7 @@ def solve_once(
     from pypfopt.base_optimizer import BaseConvexOptimizer
     from pypfopt.black_litterman import BlackLittermanModel
 
+    validate_supported_constraints(request)
     if request.objective not in FAMILY_OBJECTIVES[request.family]:
         raise OptimizationError("所选优化目标与策略族不兼容")
     prices = prices.ffill().dropna(how="any")
@@ -172,6 +245,16 @@ def solve_once(
     else:
         excluded = []
     columns = list(prices.columns)
+    if excluded:
+        excluded_ids = {item["asset_id"] for item in excluded}
+        for constraint in request.constraints:
+            if constraint.asset_id not in excluded_ids:
+                continue
+            if constraint.frozen_weight is not None or (constraint.min_weight is not None and constraint.min_weight > 0):
+                raise OptimizationError(
+                    f"{constraint.asset_id} 因高度相关被剔除，但设置了冻结或最小权重约束。"
+                    "请关闭相关性剔除或放宽该资产约束。"
+                )
     returns = expected_returns.returns_from_prices(prices).dropna(how="any")
     bounds = _bounds(columns, request) if request.family != OptimizerFamily.HRP else [(0, 1)] * len(columns)
     mu = _expected_returns(prices, request, benchmark_prices)
@@ -183,11 +266,13 @@ def solve_once(
 
     if request.family == OptimizerFamily.MEAN_VARIANCE:
         covariance = _risk_matrix(prices, request)
+        _ensure_target_return_feasible(mu, bounds, request)
         optimizer = EfficientFrontier(mu, covariance, weight_bounds=bounds)
         _add_secondary(optimizer, request, columns, previous_weights)
         result_weights = _solve_efficient_frontier(optimizer, request)
         performance = optimizer.portfolio_performance(risk_free_rate=request.risk_free_rate)
     elif request.family == OptimizerFamily.SEMIVARIANCE:
+        _ensure_target_return_feasible(mu, bounds, request)
         optimizer = EfficientSemivariance(
             mu, returns, frequency=252, benchmark=request.risk_free_rate / 252, weight_bounds=bounds
         )
@@ -202,6 +287,7 @@ def solve_once(
             result_weights = optimizer.max_quadratic_utility(risk_aversion=request.risk_aversion)
         performance = optimizer.portfolio_performance(risk_free_rate=request.risk_free_rate)
     elif request.family == OptimizerFamily.CVAR:
+        _ensure_target_return_feasible(mu, bounds, request)
         optimizer = EfficientCVaR(mu, returns, beta=request.tail_confidence, weight_bounds=bounds)
         _add_secondary(optimizer, request, columns, previous_weights)
         if request.objective == OptimizationObjective.MIN_CVAR:
@@ -212,6 +298,7 @@ def solve_once(
             result_weights = optimizer.efficient_risk(request.target_risk)
         performance = optimizer.portfolio_performance()
     elif request.family == OptimizerFamily.CDAR:
+        _ensure_target_return_feasible(mu, bounds, request)
         optimizer = EfficientCDaR(mu, returns, beta=request.tail_confidence, weight_bounds=bounds)
         _add_secondary(optimizer, request, columns, previous_weights)
         if request.objective == OptimizationObjective.MIN_CDAR:
@@ -244,17 +331,23 @@ def solve_once(
         benchmark = benchmark_prices.reindex(prices.index).ffill().dropna()
         asset_map = {asset["id"]: asset for asset in assets}
         caps = {column: asset_map.get(column, {}).get("market_cap") for column in columns}
-        views = {view.asset_id: view.expected_return for view in request.bl_views if view.asset_id in columns}
-        confidences = [view.confidence for view in request.bl_views if view.asset_id in columns]
+        selected_views = [view for view in request.bl_views if view.asset_id in columns]
+        views = {view.asset_id: view.expected_return for view in selected_views}
+        confidences = [view.confidence for view in selected_views]
         if not views:
             raise OptimizationError("相关性过滤后没有可用的Black-Litterman观点")
         prior_mode = request.bl_prior
         if historical and prior_mode == "market":
             prior_mode = "equal"
-        if prior_mode == "market" and all(caps.get(column) and caps[column] > 0 for column in columns):
+        if prior_mode == "market" and len(benchmark) > 1 and all(caps.get(column) and caps[column] > 0 for column in columns):
             risk_aversion = float(black_litterman.market_implied_risk_aversion(benchmark, request.risk_free_rate))
-            prior: str | pd.Series = "market"
-            kwargs = {"market_caps": caps, "risk_aversion": risk_aversion}
+            if np.isfinite(risk_aversion):
+                prior: str | pd.Series = "market"
+                kwargs = {"market_caps": caps, "risk_aversion": risk_aversion}
+            else:
+                prior_mode = "equal"
+                prior = "equal"
+                kwargs = {}
         elif prior_mode == "estimator":
             prior = mu
             kwargs = {}
@@ -268,6 +361,7 @@ def solve_once(
         )
         posterior_returns = model.bl_returns()
         posterior_covariance = model.bl_cov()
+        _ensure_target_return_feasible(posterior_returns, bounds, request)
         optimizer = EfficientFrontier(posterior_returns, posterior_covariance, weight_bounds=bounds)
         _add_secondary(optimizer, request, columns, previous_weights)
         result_weights = _solve_efficient_frontier(optimizer, request)
@@ -278,6 +372,8 @@ def solve_once(
                 key: float(value) for key, value in zip(columns, model.pi.reshape(-1), strict=True)
             },
             "posterior_returns": {key: float(value) for key, value in posterior_returns.items()},
+            "views": {view.asset_id: float(view.expected_return) for view in selected_views},
+            "view_confidences": {view.asset_id: float(view.confidence) for view in selected_views},
         }
     else:
         benchmark = benchmark_prices.reindex(returns.index).ffill().pct_change(fill_method=None).dropna()
@@ -309,6 +405,25 @@ def solve_once(
     )
 
 
+def solve_once(
+    prices: pd.DataFrame,
+    benchmark_prices: pd.Series,
+    request: OptimizationRequest,
+    assets: list[dict[str, Any]],
+    previous_weights: dict[str, float] | None = None,
+    historical: bool = False,
+) -> SolveResult:
+    try:
+        return _solve_once_impl(prices, benchmark_prices, request, assets, previous_weights, historical)
+    except OptimizationError:
+        raise
+    except Exception as exc:
+        translated = _translated_optimizer_error(exc, request)
+        if translated is not None:
+            raise translated from exc
+        raise
+
+
 class OptimizationService:
     def __init__(self, market_data: MarketDataService):
         self.market_data = market_data
@@ -316,19 +431,30 @@ class OptimizationService:
     def run(self, request: OptimizationRequest, progress=None) -> dict[str, Any]:
         if len(request.positions) > 100:
             raise OptimizationError("单次优化最多支持100项资产")
+        validate_supported_constraints(request)
         prices, benchmark, assets = self.market_data.load_price_matrix(
             request.positions, request.benchmark_id, request.start_date, request.end_date, progress
         )
         prices = prices.ffill()
         asset_types = {asset["id"]: AssetType(asset["asset_type"]) for asset in assets}
         original_weights = {item.asset_id: item.weight for item in request.positions}
-        training_end = pd.Timestamp(request.optimization_date or request.end_date)
+        is_out_of_sample = request.analysis_mode == OptimizationMode.OUT_OF_SAMPLE
+        if is_out_of_sample:
+            if request.optimization_date is not None:
+                training_end = pd.Timestamp(request.optimization_date)
+                date_source = "explicit"
+            else:
+                training_end = pd.Timestamp(request.start_date) + pd.DateOffset(years=request.training_years)
+                date_source = "derived"
+        else:
+            training_end = pd.Timestamp(request.end_date)
+            date_source = "in_sample"
         available_end = prices.index[prices.index <= training_end]
         if available_end.empty:
             raise OptimizationError("优化日期之前没有行情")
         first_cutoff = available_end[-1]
         cutoffs = [first_cutoff]
-        if request.optimization_date and request.reoptimize != "ONCE":
+        if is_out_of_sample and request.reoptimize != "ONCE":
             future = prices.index[prices.index > first_cutoff]
             periods = future.to_period("Q" if request.reoptimize == "QUARTERLY" else "Y")
             for period in periods.unique():
@@ -347,13 +473,13 @@ class OptimizationService:
                 progress(45 + int(35 * (index + 1) / len(cutoffs)), f"正在求解第 {index + 1}/{len(cutoffs)} 个训练窗口")
             solution = solve_once(
                 training_prices, training_benchmark, request, assets, previous_weights=previous,
-                historical=bool(request.optimization_date),
+                historical=is_out_of_sample,
             )
             solutions.append((cutoff, solution))
             previous = solution.weights
 
         latest = solutions[-1][1]
-        if request.optimization_date:
+        if is_out_of_sample:
             out_of_sample_dates = prices.index[prices.index > first_cutoff]
             if len(out_of_sample_dates) < 3:
                 raise OptimizationError("优化日期之后的样本外数据不足")
@@ -388,6 +514,27 @@ class OptimizationService:
             key: optimized_result["metrics"].get(key, 0) - original_result["metrics"].get(key, 0)
             for key in ("cagr", "volatility", "sharpe", "sortino", "max_drawdown")
         }
+        first_window_start = first_cutoff - pd.DateOffset(years=request.training_years)
+        initial_training_dates = prices.index[prices.index > first_window_start]
+        training_start = initial_training_dates[0] if len(initial_training_dates) else first_cutoff
+        data_use = {
+            "mode": mode,
+            "date_source": date_source,
+            "training_start": training_start.strftime("%Y-%m-%d"),
+            "training_end": first_cutoff.strftime("%Y-%m-%d"),
+            "evaluation_start": analysis_prices.index[0].strftime("%Y-%m-%d"),
+            "evaluation_end": analysis_prices.index[-1].strftime("%Y-%m-%d"),
+        }
+        warnings: list[str] = []
+        if not is_out_of_sample:
+            warnings.append("当前为样本内分析：训练与评估使用重叠数据，结果可能高估策略表现")
+        else:
+            if date_source == "derived":
+                warnings.append("未指定首次优化日期，已按分析开始日期加训练窗口自动推导样本外起点")
+            if len(analysis_prices) < 252:
+                warnings.append("样本外区间不足 252 个交易日，结果稳定性有限")
+        if len(solutions) > 1:
+            warnings.append(f"本次共执行 {len(solutions)} 个训练窗口的滚动再优化")
         return {
             "mode": mode, "family": request.family.value, "objective": request.objective.value,
             "weights": latest.weights, "expected": {
@@ -399,4 +546,5 @@ class OptimizationService:
                 {"date": cutoff.strftime("%Y-%m-%d"), "weights": solution.weights} for cutoff, solution in solutions
             ],
             "original": original_result, "optimized": optimized_result, "improvements": improvements,
+            "data_use": data_use, "warnings": warnings,
         }

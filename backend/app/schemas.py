@@ -22,6 +22,11 @@ class RebalanceFrequency(StrEnum):
     YEARLY = "YEARLY"
 
 
+class OptimizationMode(StrEnum):
+    OUT_OF_SAMPLE = "OUT_OF_SAMPLE"
+    IN_SAMPLE = "IN_SAMPLE"
+
+
 class OptimizerFamily(StrEnum):
     MEAN_VARIANCE = "MEAN_VARIANCE"
     SEMIVARIANCE = "SEMIVARIANCE"
@@ -127,8 +132,13 @@ class PortfolioCreate(BaseModel):
 
 class Portfolio(PortfolioCreate):
     id: str
+    version: int = 1
     created_at: datetime
     updated_at: datetime
+
+
+class PortfolioUpdate(PortfolioCreate):
+    expected_version: int = Field(ge=1)
 
 
 class FeeConfig(BaseModel):
@@ -154,6 +164,8 @@ class BacktestRequest(BaseModel):
             raise ValueError("结束日期必须晚于开始日期")
         if abs(sum(item.weight for item in self.positions) - 1) > 1e-5:
             raise ValueError("组合权重合计必须为 100%")
+        if len({item.asset_id for item in self.positions}) != len(self.positions):
+            raise ValueError("组合中存在重复资产")
         return self
 
 
@@ -185,6 +197,7 @@ class OptimizationRequest(BacktestRequest):
     training_years: int = Field(default=3)
     optimization_date: date | None = None
     reoptimize: str = Field(default="ONCE", pattern="^(ONCE|QUARTERLY|YEARLY)$")
+    analysis_mode: OptimizationMode = OptimizationMode.OUT_OF_SAMPLE
     target_return: float | None = Field(default=None, ge=-1, le=3)
     target_risk: float | None = Field(default=None, gt=0, le=3)
     risk_aversion: float = Field(default=1, gt=0, le=1000)
@@ -204,10 +217,42 @@ class OptimizationRequest(BacktestRequest):
             raise ValueError("所选优化目标与策略族不兼容")
         if self.training_years not in {1, 3, 5}:
             raise ValueError("训练窗口只能为 1、3 或 5 年")
+        if self.analysis_mode == OptimizationMode.OUT_OF_SAMPLE:
+            if self.optimization_date is not None:
+                if not (self.start_date < self.optimization_date < self.end_date):
+                    raise ValueError("首次优化日期必须位于分析开始日期和结束日期之间")
+            else:
+                try:
+                    derived = self.start_date.replace(year=self.start_date.year + self.training_years)
+                except ValueError:
+                    derived = date(self.start_date.year + self.training_years, 2, 28)
+                if derived >= self.end_date:
+                    raise ValueError("训练窗口必须早于分析结束日期，以保留样本外评估区间")
         if self.global_min_weight > self.global_max_weight:
             raise ValueError("全局最小权重不能大于最大权重")
-        if self.family == OptimizerFamily.BLACK_LITTERMAN and not self.bl_views:
-            raise ValueError("Black-Litterman 至少需要一个资产看法")
+        position_ids = {item.asset_id for item in self.positions}
+        constraint_ids = [item.asset_id for item in self.constraints]
+        if len(set(constraint_ids)) != len(constraint_ids):
+            raise ValueError("单资产约束不能重复")
+        for constraint in self.constraints:
+            if constraint.asset_id not in position_ids:
+                raise ValueError(f"约束资产 {constraint.asset_id} 不在当前组合中")
+            lower = constraint.min_weight if constraint.min_weight is not None else self.global_min_weight
+            upper = constraint.max_weight if constraint.max_weight is not None else self.global_max_weight
+            if lower > upper:
+                raise ValueError(f"{constraint.asset_id} 的最小权重大于最大权重")
+            if constraint.frozen_weight is not None and not (lower - 1e-9 <= constraint.frozen_weight <= upper + 1e-9):
+                raise ValueError(f"{constraint.asset_id} 的冻结权重必须位于最小与最大权重之间")
+            if constraint.frozen_weight is not None and not (self.global_min_weight - 1e-9 <= constraint.frozen_weight <= self.global_max_weight + 1e-9):
+                raise ValueError(f"{constraint.asset_id} 的冻结权重必须位于全局权重范围内")
+        if self.family == OptimizerFamily.BLACK_LITTERMAN:
+            if not self.bl_views:
+                raise ValueError("Black-Litterman 至少需要一个资产看法")
+            view_ids = [item.asset_id for item in self.bl_views]
+            if len(set(view_ids)) != len(view_ids):
+                raise ValueError("Black-Litterman 资产看法不能重复")
+            if any(asset_id not in position_ids for asset_id in view_ids):
+                raise ValueError("Black-Litterman 资产看法必须来自当前组合")
         if self.objective in {OptimizationObjective.TARGET_RETURN} and self.target_return is None:
             raise ValueError("该目标需要填写目标收益")
         if self.objective in {

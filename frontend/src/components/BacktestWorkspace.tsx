@@ -31,18 +31,31 @@ export function BacktestWorkspace({
   const [commission, setCommission] = useState(2.5);
   const [stampDuty, setStampDuty] = useState(5);
   const [slippage, setSlippage] = useState(0);
-  const { job, error, run, reset } = useJobRunner<BacktestResult>(initialJob);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const { job, error, run, reset, cancel } = useJobRunner<BacktestResult>(initialJob);
 
   const selectPortfolio = (portfolio: Portfolio) => {
     reset();
     onPortfolioSelect(portfolio);
   };
 
-  const submit = () => run(() => api.runBacktest({
-    positions, start_date: startDate, end_date: endDate, initial_capital: capital,
-    rebalance, benchmark_id: benchmark, risk_free_rate: riskFree / 100,
-    fees: { enabled: feesEnabled, commission_bps: commission, stamp_duty_bps: stampDuty, slippage_bps: slippage },
-  }));
+  const submit = () => {
+    setLocalError(null);
+    if (!positions.length) { setLocalError("请先添加组合资产"); return; }
+    if (!startDate || !endDate || startDate >= endDate) { setLocalError("结束日期必须晚于开始日期"); return; }
+    if (!Number.isFinite(capital) || capital <= 0) { setLocalError("初始资金必须大于 0"); return; }
+    if (!Number.isFinite(riskFree) || riskFree < -100 || riskFree > 100) { setLocalError("无风险利率必须在 -100% 到 100% 之间"); return; }
+    if (feesEnabled && [commission, stampDuty, slippage].some((value) => !Number.isFinite(value) || value < 0)) {
+      setLocalError("交易费率不能为负数"); return;
+    }
+    const total = positions.reduce((sum, item) => sum + item.weight, 0);
+    if (Math.abs(total - 1) > 0.0001) { setLocalError("组合权重合计必须为 100%"); return; }
+    void run(() => api.runBacktest({
+      positions, start_date: startDate, end_date: endDate, initial_capital: capital,
+      rebalance, benchmark_id: benchmark, risk_free_rate: riskFree / 100,
+      fees: { enabled: feesEnabled, commission_bps: commission, stamp_duty_bps: stampDuty, slippage_bps: slippage },
+    }));
+  };
 
   return (
     <div className="workspace-grid">
@@ -78,8 +91,9 @@ export function BacktestWorkspace({
           <label className="field"><span>印花税 bp</span><input type="number" value={stampDuty} onChange={(event) => setStampDuty(Number(event.target.value))} /></label>
           <label className="field"><span>滑点 bp</span><input type="number" value={slippage} onChange={(event) => setSlippage(Number(event.target.value))} /></label>
         </div>}
-        <button className="run-button" onClick={submit} disabled={positions.length === 0 || job?.status === "RUNNING"}><Play size={17} fill="currentColor" />运行回测</button>
-        {error && <div className="inline-message error">{error}</div>}
+        <button className="run-button" onClick={submit} disabled={positions.length === 0 || ["PENDING", "RUNNING"].includes(job?.status || "")}><Play size={17} fill="currentColor" />运行回测</button>
+        {(["PENDING", "RUNNING"].includes(job?.status || "")) && <button type="button" className="secondary-button" onClick={() => void cancel()}>取消任务</button>}
+        {(localError || error) && <div className="inline-message error" role="alert">{localError || error}</div>}
       </aside>
       <main className="analysis-pane">
         {job && (job.status === "PENDING" || job.status === "RUNNING") && <JobProgress progress={job.progress} message={job.message} />}

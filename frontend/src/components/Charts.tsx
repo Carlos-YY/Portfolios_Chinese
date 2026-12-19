@@ -1,11 +1,47 @@
 import * as Tabs from "@radix-ui/react-tabs";
 import ReactECharts from "echarts-for-react";
+import { useMemo } from "react";
 import type { BacktestResult, Metrics, OptimizationResult, Position } from "../types";
 
 const COLORS = { portfolio: "#11877a", original: "#59636b", benchmark: "#c58a1b", positive: "#d44c42", negative: "#25855a" };
 
 const pct = (value: number) => `${(value * 100).toFixed(2)}%`;
 const number = (value: number) => Number.isFinite(value) ? value.toFixed(2) : "—";
+const cumulativeReturn = (value: number | undefined) => value === undefined ? undefined : value - 1;
+function downloadText(filename: string, content: string, type: string) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+function ExportButtons({ result, prefix }: { result: BacktestResult; prefix: string }) {
+  const exportJson = () => downloadText(
+    `${prefix}-${result.effective_start}-${result.effective_end}.json`,
+    JSON.stringify(result, null, 2),
+    "application/json",
+  );
+  const exportCsv = () => {
+    const rows = ["date,portfolio,benchmark", ...result.performance.map((item) => `${item.date},${item.portfolio},${item.benchmark}`)];
+    downloadText(
+      `${prefix}-${result.effective_start}-${result.effective_end}.csv`,
+      rows.join("\n"),
+      "text/csv;charset=utf-8",
+    );
+  };
+  return <div className="toolbar-actions">
+    <button type="button" className="secondary-button" onClick={exportJson}>导出 JSON</button>
+    <button type="button" className="secondary-button" onClick={exportCsv}>导出净值 CSV</button>
+  </div>;
+}
+
+const symmetricReturnExtent = (series: Array<Array<number | undefined>>) => {
+  const values = series.flat().filter((value): value is number => value !== undefined && Number.isFinite(value));
+  const maxAbs = Math.max(...values.map((value) => Math.abs(value)), 0.01);
+  return { min: -maxAbs, max: maxAbs };
+};
 
 export function MetricsBand({ metrics, benchmark, improvements }: { metrics: Metrics; benchmark?: Metrics; improvements?: Record<string, number> }) {
   const items = [
@@ -38,16 +74,25 @@ export function PerformanceChart({ result, optimized }: { result: BacktestResult
   const originalMap = new Map(result.performance.map((item) => [item.date, item]));
   const optimizedMap = optimized ? new Map(optimized.performance.map((item) => [item.date, item])) : null;
   const dates = optimized ? optimized.performance.map((item) => item.date) : result.performance.map((item) => item.date);
+  const optimizedPortfolio = dates.map((date) => cumulativeReturn(optimizedMap?.get(date)?.portfolio));
+  const originalPortfolio = dates.map((date) => cumulativeReturn(originalMap.get(date)?.portfolio));
+  const optimizedBenchmark = dates.map((date) => cumulativeReturn(optimizedMap?.get(date)?.benchmark));
+  const portfolio = result.performance.map((item) => cumulativeReturn(item.portfolio));
+  const benchmark = result.performance.map((item) => cumulativeReturn(item.benchmark));
+  const yExtent = optimized
+    ? symmetricReturnExtent([optimizedPortfolio, originalPortfolio, optimizedBenchmark])
+    : symmetricReturnExtent([portfolio, benchmark]);
   return <ReactECharts className="chart" option={{
     ...chartBase(), legend: { top: 0, right: 20 }, xAxis: { type: "category", data: dates, boundaryGap: false, axisLabel: { hideOverlap: true } },
-    yAxis: { type: "value", axisLabel: { formatter: (value: number) => `${(value * 100).toFixed(0)}%` } },
+    tooltip: { ...chartBase().tooltip, valueFormatter: (value: number) => pct(value) },
+    yAxis: { type: "value", ...yExtent, axisLabel: { formatter: (value: number) => `${(value * 100).toFixed(0)}%` } },
     series: optimized ? [
-      { name: "优化组合", type: "line", showSymbol: false, data: dates.map((date) => optimizedMap?.get(date)?.portfolio), lineStyle: { width: 2.5, color: COLORS.portfolio }, itemStyle: { color: COLORS.portfolio } },
-      { name: "原组合", type: "line", showSymbol: false, data: dates.map((date) => originalMap.get(date)?.portfolio), lineStyle: { width: 1.5, color: COLORS.original }, itemStyle: { color: COLORS.original } },
-      { name: "基准", type: "line", showSymbol: false, data: dates.map((date) => optimizedMap?.get(date)?.benchmark), lineStyle: { width: 1.5, type: "dashed", color: COLORS.benchmark }, itemStyle: { color: COLORS.benchmark } },
+      { name: "优化组合", type: "line", showSymbol: false, data: optimizedPortfolio, lineStyle: { width: 2.5, color: COLORS.portfolio }, itemStyle: { color: COLORS.portfolio } },
+      { name: "原组合", type: "line", showSymbol: false, data: originalPortfolio, lineStyle: { width: 1.5, color: COLORS.original }, itemStyle: { color: COLORS.original } },
+      { name: "基准", type: "line", showSymbol: false, data: optimizedBenchmark, lineStyle: { width: 1.5, type: "dashed", color: COLORS.benchmark }, itemStyle: { color: COLORS.benchmark } },
     ] : [
-      { name: "组合", type: "line", showSymbol: false, data: result.performance.map((item) => item.portfolio), lineStyle: { width: 2.5, color: COLORS.portfolio }, itemStyle: { color: COLORS.portfolio } },
-      { name: "基准", type: "line", showSymbol: false, data: result.performance.map((item) => item.benchmark), lineStyle: { width: 1.5, type: "dashed", color: COLORS.benchmark }, itemStyle: { color: COLORS.benchmark } },
+      { name: "组合", type: "line", showSymbol: false, data: portfolio, lineStyle: { width: 2.5, color: COLORS.portfolio }, itemStyle: { color: COLORS.portfolio } },
+      { name: "基准", type: "line", showSymbol: false, data: benchmark, lineStyle: { width: 1.5, type: "dashed", color: COLORS.benchmark }, itemStyle: { color: COLORS.benchmark } },
     ],
   }} />;
 }
@@ -61,19 +106,26 @@ export function DrawdownChart({ result }: { result: BacktestResult }) {
 }
 
 export function AllocationChart({ result, positions }: { result: BacktestResult; positions: Position[] }) {
-  const names = new Map(positions.map((item) => [item.asset_id, item.name]));
-  const assets = positions.map((item) => item.asset_id).filter((id) => result.allocations.some((row) => typeof row[id] === "number"));
+  const names = useMemo(() => new Map(positions.map((item) => [item.asset_id, item.name])), [positions]);
+  const assets = useMemo(() => {
+    const available = new Set(result.allocations.length ? Object.keys(result.allocations[0]) : []);
+    return positions.map((item) => item.asset_id).filter((id) => available.has(id));
+  }, [positions, result.allocations]);
+  const dates = useMemo(() => result.allocations.map((row) => row.date), [result.allocations]);
   return <ReactECharts className="chart tall" option={{
-    ...chartBase(), legend: { top: 0, type: "scroll" }, xAxis: { type: "category", data: result.allocations.map((row) => row.date), boundaryGap: false, axisLabel: { hideOverlap: true } },
+    ...chartBase(), legend: { top: 0, type: "scroll" }, xAxis: { type: "category", data: dates, boundaryGap: false, axisLabel: { hideOverlap: true } },
     yAxis: { type: "value", max: 1, axisLabel: { formatter: (value: number) => `${Math.round(value * 100)}%` } },
     series: assets.map((id) => ({ name: names.get(id) || id, type: "line", stack: "weight", areaStyle: {}, showSymbol: false, lineStyle: { width: 0 }, data: result.allocations.map((row) => row[id] || 0) })),
   }} />;
 }
 
 export function CorrelationChart({ result, positions }: { result: BacktestResult; positions: Position[] }) {
-  const labels = Object.keys(result.correlation);
-  const names = new Map(positions.map((item) => [item.asset_id, item.name]));
-  const data = labels.flatMap((row, y) => labels.map((column, x) => [x, y, result.correlation[row][column]]));
+  const labels = useMemo(() => Object.keys(result.correlation), [result.correlation]);
+  const names = useMemo(() => new Map(positions.map((item) => [item.asset_id, item.name])), [positions]);
+  const data = useMemo(
+    () => labels.flatMap((row, y) => labels.map((column, x) => [x, y, result.correlation[row][column]])),
+    [labels, result.correlation],
+  );
   return <ReactECharts className="chart tall" option={{
     tooltip: { position: "top", formatter: (params: { value: [number, number, number] }) => `${names.get(labels[params.value[1]])}<br/>${names.get(labels[params.value[0]])}: ${params.value[2].toFixed(2)}` },
     grid: { left: 110, right: 32, top: 24, bottom: 82 },
@@ -109,6 +161,12 @@ function ContributionChart({ result, positions }: { result: BacktestResult; posi
 export function BacktestResults({ result, positions }: { result: BacktestResult; positions: Position[] }) {
   return (
     <div className="results-stack">
+      {(result.warnings?.length || 0) > 0 && (
+        <div className="inline-message warning" role="status">
+          {result.warnings!.map((warning) => <div key={warning}>{warning}</div>)}
+        </div>
+      )}
+      <div className="result-action-row"><div /><ExportButtons result={result} prefix="backtest" /></div>
       <MetricsBand metrics={result.metrics} benchmark={result.benchmark_metrics} />
       <section className="result-section"><header><h3>组合表现</h3><span>{result.effective_start} 至 {result.effective_end}</span></header><PerformanceChart result={result} /></section>
       <Tabs.Root defaultValue="drawdown" className="result-tabs">
@@ -147,12 +205,17 @@ function FrontierChart({ result }: { result: OptimizationResult }) {
 function BlChart({ result, positions }: { result: OptimizationResult; positions: Position[] }) {
   const prior = result.model_detail.prior_returns || {};
   const posterior = result.model_detail.posterior_returns || {};
+  const views = result.model_detail.views || {};
   const ids = Object.keys(posterior);
   const names = new Map(positions.map((item) => [item.asset_id, item.name]));
   return <ReactECharts className="chart" option={{
     grid: { left: 92, right: 28, top: 36, bottom: 30 }, tooltip: { trigger: "axis", axisPointer: { type: "shadow" } }, legend: { top: 0 },
     xAxis: { type: "value", axisLabel: { formatter: (value: number) => `${(value * 100).toFixed(0)}%` } }, yAxis: { type: "category", data: ids.map((id) => names.get(id) || id) },
-    series: [{ name: "先验", type: "bar", data: ids.map((id) => prior[id] || 0), itemStyle: { color: COLORS.original } }, { name: "后验", type: "bar", data: ids.map((id) => posterior[id] || 0), itemStyle: { color: COLORS.portfolio } }],
+    series: [
+      { name: "先验", type: "bar", data: ids.map((id) => prior[id] || 0), itemStyle: { color: COLORS.original } },
+      { name: "观点", type: "bar", data: ids.map((id) => views[id] ?? null), itemStyle: { color: COLORS.benchmark } },
+      { name: "后验", type: "bar", data: ids.map((id) => posterior[id] || 0), itemStyle: { color: COLORS.portfolio } },
+    ],
   }} />;
 }
 
@@ -171,16 +234,27 @@ function HrpTree({ result, positions }: { result: OptimizationResult; positions:
   }} />;
 }
 
-export function OptimizationResults({ result, positions, onSave }: { result: OptimizationResult; positions: Position[]; onSave: () => void }) {
+export function OptimizationResults({ result, positions, onSave, saving = false }: { result: OptimizationResult; positions: Position[]; onSave: () => void; saving?: boolean }) {
   return (
     <div className="results-stack">
-      <div className="result-action-row"><div><span className="eyebrow">{result.mode === "OUT_OF_SAMPLE" ? "样本外结果" : "当前推荐"}</span><h2>优化配置</h2></div><button className="primary-button" onClick={onSave}>保存为新组合</button></div>
+      <div className="result-action-row"><div><span className="eyebrow">{result.mode === "OUT_OF_SAMPLE" ? "样本外结果" : "样本内结果（可能过拟合）"}</span><h2>优化配置</h2></div><button className="primary-button" disabled={saving} onClick={onSave}>{saving ? "保存中" : "保存为新组合"}</button></div>
+      <div className="result-action-row"><div /><ExportButtons result={result.optimized} prefix="optimization" /></div>
+      {(result.warnings?.length || 0) > 0 && (
+        <div className="inline-message warning" role="status">
+          {result.warnings!.map((warning) => <div key={warning}>{warning}</div>)}
+        </div>
+      )}
+      {result.data_use && (
+        <div className="inline-message" role="status">
+          训练区间：{result.data_use.training_start} 至 {result.data_use.training_end}；评估区间：{result.data_use.evaluation_start} 至 {result.data_use.evaluation_end}
+        </div>
+      )}
       <MetricsBand metrics={result.optimized.metrics} improvements={result.improvements} />
       <section className="result-section"><header><h3>原始与优化权重</h3><span>零权重资产不会进入新组合</span></header><WeightComparison result={result} positions={positions} /></section>
       <section className="result-section"><header><h3>样本表现</h3><span>优化、原组合与基准</span></header><PerformanceChart result={result.original} optimized={result.optimized} /></section>
       {result.frontier.length > 0 && <section className="result-section"><header><h3>有效前沿</h3><span>风险与预期收益</span></header><FrontierChart result={result} /></section>}
       {result.clusters.length > 0 && <section className="result-section"><header><h3>层次聚类</h3><span>HRP 资产关系</span></header><HrpTree result={result} positions={positions} /></section>}
-      {result.model_detail.posterior_returns && <section className="result-section"><header><h3>Black-Litterman 收益</h3><span>先验与观点融合后的后验</span></header><BlChart result={result} positions={positions} /></section>}
+      {result.model_detail.posterior_returns && <section className="result-section"><header><h3>Black-Litterman 收益</h3><span>先验、输入观点与后验</span></header><BlChart result={result} positions={positions} /></section>}
       <section className="result-section"><header><h3>优化配置变化</h3><span>{result.weight_history.length} 个优化窗口</span></header><AllocationChart result={result.optimized} positions={positions} /></section>
       <section className="result-section"><header><h3>优化组合回撤</h3><span>峰值至谷值</span></header><DrawdownChart result={result.optimized} /></section>
       <section className="result-section"><header><h3>资产相关性</h3><span>训练资产日收益率</span></header><CorrelationChart result={result.optimized} positions={positions} /></section>
