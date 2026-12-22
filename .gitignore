@@ -12,6 +12,8 @@ frontend/dist/
 frontend/playwright-report/
 frontend/test-results/
 frontend/coverage/
+/组合实验室-离线版.html
+/配置研究室-完整项目.zip
 frontend/*.tsbuildinfo
 frontend/vite.config.js
 frontend/vite.config.d.ts

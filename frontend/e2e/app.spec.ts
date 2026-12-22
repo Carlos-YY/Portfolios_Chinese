@@ -97,6 +97,34 @@ test("创建组合并完成多策略优化、错误恢复和保存", async ({ pa
   await expect(page.getByText("优化组合已保存到组合库")).toBeVisible();
 });
 
+test('定投摘要、买入日圆点与明细使用同一笔实际成交', async ({page}) => {
+  await mockApi(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.route('**/api/portfolios', route => route.fulfill({json:[{id:'saved',name:'测试组合',positions}]}));
+  const date = dates[22];
+  const result = {...backtest(), total_contributed: 11000, terminal_value: 12300, net_profit: 1300,
+    investment_return: 1300 / 11000, contribution_count: 1,
+    contribution_events: [{date, scheduled_dates: [date], amount:1000, cumulative_contributed:11000, account_value:11660, fee:0}]};
+  await page.route('**/api/backtests', route => route.fulfill({json:{job_id:'recurring'}}));
+  await page.route('**/api/jobs/recurring**', route => route.fulfill({json:{status:'COMPLETED',result}}));
+  await page.goto('/');
+  await page.getByRole('button',{name:'回测',exact:true}).click();
+  await page.getByRole('switch',{name:'定投计划'}).click();
+  await page.getByLabel('初始资金').fill('10000');
+  await page.getByLabel('首次定投日期').fill(date);
+  await page.getByRole('button',{name:'运行回测'}).click();
+  await expect(page.getByLabel('定投摘要')).toContainText('¥1,300');
+  const chart = page.locator('.chart').first();
+  await chart.scrollIntoViewIfNeeded();
+  // This installment is exactly halfway along the time axis, between the two grid margins.
+  const width = await chart.evaluate(el => el.clientWidth);
+  await chart.hover({position:{x:56+(width-80)/2, y:130}});
+  await expect(chart).toContainText('定投买入');
+  await expect(chart).toContainText('¥1,000');
+  await page.getByText('定投明细').click();
+  await expect(page.locator('.purchase-ledger tbody')).toContainText(date);
+});
+
 test("PC 首屏没有横向溢出", async ({ page }) => {
   await mockApi(page);
   await page.goto("/");
@@ -104,4 +132,50 @@ test("PC 首屏没有横向溢出", async ({ page }) => {
   expect(dimensions.scroll).toBeLessThanOrEqual(dimensions.client + 1);
   await expect(page.getByRole("button", { name: "组合", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "数据", exact: true })).toBeVisible();
+});
+
+test('权重联动、快捷搜索与双主题保留编辑状态', async ({page}) => {
+  await mockApi(page);
+  await page.goto('/');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.getByRole('button', {name: '沪深300 ETF'}).click();
+  await page.getByRole('option', {name: /沪深300ETF/}).click();
+  await page.getByLabel('搜索资产').fill('000001');
+  await page.getByRole('option', {name: /平安银行/}).click();
+  await page.getByLabel('目标权重').first().fill('35');
+  await expect(page.locator('.weight-total')).toContainText('85.0%');
+  await expect(page.getByRole('button', {name:'保存', exact:true})).toBeDisabled();
+  await page.getByRole('button', {name:'切换到浅色模式'}).click();
+  await expect(page.locator('.ring-label')).toContainText('85%');
+  await page.getByTitle('收起侧栏').click();
+  await page.getByRole('button', {name:'等权分配'}).click();
+  await expect(page.getByLabel('目标权重').first()).toHaveValue('50.0');
+  await page.keyboard.press('Control+k');
+  const quick = page.getByLabel('搜索组合或工具');
+  await expect(quick).toBeFocused();
+  await quick.fill('历史');
+  await quick.press('Enter');
+  await expect(page.locator('.position-preview')).toContainText('50,000.00');
+  await page.reload();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+});
+
+test('窄屏可切换组合、打开日期选择器及查看实验图表', async ({page}) => {
+  await mockApi(page);
+  await page.route('**/api/portfolios', r => r.fulfill({json:[{id:'p1',name:'双资产',positions}]}));
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.goto('/');
+  await page.setViewportSize({width: 390, height: 844});
+  await page.getByRole('button', {name:'双资产 2 项资产'}).click();
+  await page.getByRole('button', {name:'组合回测'}).click();
+  await page.getByLabel('开始日期').click();
+  await expect(page.getByRole('dialog', {name:'开始日期选择器'})).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button',{name:'实验室',exact:true}).click();
+  await page.getByRole('button',{name:'切换数据'}).click();
+  await expect(page.getByLabel('实验组合')).toBeVisible();
+  await page.getByRole('button',{name:'收起设置'}).click();
+  await expect(page.locator('.entry-detail canvas')).toBeVisible();
+  await page.setViewportSize({width: 320, height: 740});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 });

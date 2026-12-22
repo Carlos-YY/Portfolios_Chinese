@@ -1,22 +1,44 @@
-import { useEffect, useRef, useState } from "react";
-import { Activity, BarChart3, Database, FolderKanban, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Activity, ChartNoAxesCombined, Database, FlaskConical, ChartPie, PanelLeft, RefreshCw, Blend, GitCompareArrows } from "lucide-react";
+import { ThemeToggle } from './theme';
+import { QuickSearch } from './components/QuickSearch';
 import { api } from "./api";
-import { BacktestWorkspace } from "./components/BacktestWorkspace";
-import { OptimizationWorkspace } from "./components/OptimizationWorkspace";
 import { PortfolioEditor } from "./components/PortfolioEditor";
+import { ComparisonWorkspace } from "./components/ComparisonWorkspace";
 import type { BacktestResult, Job, OptimizationResult, Portfolio, Position } from "./types";
 
-type Page = "portfolio" | "backtest" | "optimize" | "data";
+const Lab = lazy(() => import('./lab/Lab'));
+const BacktestWorkspace = lazy(() => import('./components/BacktestWorkspace').then(m => ({default: m.BacktestWorkspace})));
+const OptimizationWorkspace = lazy(() => import('./components/OptimizationWorkspace').then(m => ({default: m.OptimizationWorkspace})));
+type Page = "portfolio" | "backtest" | "optimize" | "compare" | "lab" | "data";
 
-const navItems: Array<{ id: Page; label: string; icon: typeof FolderKanban }> = [
-  { id: "portfolio", label: "组合", icon: FolderKanban },
-  { id: "backtest", label: "回测", icon: BarChart3 },
-  { id: "optimize", label: "优化", icon: SlidersHorizontal },
-  { id: "data", label: "数据", icon: Database },
+const navItems: Array<{ id: Page; label: string; title: string; icon: typeof ChartPie }> = [
+  { id: 'portfolio', label: '组合', title: '我的组合', icon: ChartPie },
+  { id: 'lab', label: '实验室', title: '组合实验室', icon: FlaskConical },
+  { id: 'backtest', label: '回测', title: '历史回测', icon: ChartNoAxesCombined },
+  { id: 'optimize', label: '优化', title: '策略优化', icon: Blend },
+  { id: 'compare', label: '比较', title: '组合比较', icon: GitCompareArrows },
+  { id: 'data', label: '数据', title: '数据与运行记录', icon: Database },
 ];
 
 export default function App() {
-  const [page, setPage] = useState<Page>("portfolio");
+  const [page, setPage] = useState<Page>(location.hash === '#lab' ? 'lab' : 'portfolio');
+  const [labVisited, setLabVisited] = useState(page === 'lab');
+  const [collapsed, setCollapsed] = useState(false);
+  const [library, setLibrary] = useState<HTMLDivElement | null>(null);
+  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 1080px)').matches);
+  useEffect(() => {
+    const screen = window.matchMedia('(max-width: 1080px)');
+    const resize = () => setCompact(screen.matches);
+    screen.addEventListener('change', resize);
+    return () => screen.removeEventListener('change', resize);
+  }, []);
+  function navigate(next: Page) {
+    if (next === 'lab') setLabVisited(true);
+    if (next === 'lab' || location.hash === '#lab') history.replaceState(null, '', next === 'lab' ? '#lab' : location.pathname + location.search);
+    setPage(next);
+    window.scrollTo(0, 0);
+  }
   const [positions, setPositions] = useState<Position[]>([]);
   const [portfolioName, setPortfolioName] = useState("我的配置组合");
   const [portfolios, setPortfolios] = useState<Portfolio[]>([]);
@@ -144,36 +166,50 @@ export default function App() {
       }
       if (job.kind === "BACKTEST") {
         setReopenedBacktest(job as Job<BacktestResult>);
-        setPage("backtest");
+        navigate("backtest");
       } else {
         setReopenedOptimization(job as Job<OptimizationResult>);
-        setPage("optimize");
+        navigate("optimize");
       }
     } catch (reason) { setLoadingError(reason instanceof Error ? reason.message : "无法打开运行记录"); }
   };
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-collapsed={collapsed}>
       <aside className="app-sidebar">
-        <div className="brand"><span>配</span><div><strong>配置研究室</strong><small>Portfolio Studio</small></div></div>
-        <nav aria-label="主导航">{navItems.map((item) => { const Icon = item.icon; return <button key={item.id} className={page === item.id ? "active" : ""} aria-current={page === item.id ? "page" : undefined} onClick={() => setPage(item.id)}><Icon size={19} /><span>{item.label}</span></button>; })}</nav>
-        <div className="data-indicator" aria-live="polite"><i className={assetCount > 0 ? "online" : ""} /><span>{initialLoading ? "正在连接服务" : assetCount > 0 ? `${assetCount.toLocaleString()} 项资产` : "等待数据同步"}</span></div>
+        <div className="brand"><img src="/studio.svg" alt=""/><strong>PORTFOLIOS<span>STUDIO</span></strong></div>
+        <nav aria-label="主导航">{navItems.map(({id, label, title, icon: Icon}) => (
+          <button key={id} aria-label={label} title={title} aria-current={page === id ? 'page' : undefined} onClick={() => navigate(id)}>
+            <Icon size={20}/><span>{title}</span><small>{label}</small>
+          </button>
+        ))}</nav>
+        <div ref={setLibrary} className="sidebar-library" />
+        <div className="data-indicator" aria-live="polite"><i className={assetCount > 0 ? 'online' : ''}/><span>{initialLoading ? '正在连接服务' : assetCount > 0 ? `本地资产库　${assetCount.toLocaleString()}` : loadingError ? '服务未连接' : '等待数据同步'}</span></div>
       </aside>
       <div className="app-main">
         <header className="topbar">
-          <div><span className="eyebrow">当前组合</span><strong>{portfolioName}</strong></div>
-          <div className="portfolio-summary"><span>{positions.length} 项资产</span><span>{(positions.reduce((sum, item) => sum + item.weight, 0) * 100).toFixed(1)}% 已配置</span></div>
+          <button className="icon-button collapse-nav" aria-expanded={!collapsed} title={collapsed ? '展开侧栏' : '收起侧栏'} onClick={() => setCollapsed(!collapsed)}><PanelLeft size={19}/></button>
+          <img className="mobile-mark" src="/studio.svg" alt="配置研究室"/>
+          <QuickSearch tools={navItems.map(item => ({...item, open: () => navigate(item.id)}))} portfolios={portfolios}
+            onSelect={item => { selectPortfolio(item); setEditorVersion(v => v + 1); navigate('portfolio'); }}/>
+          <ThemeToggle/>
         </header>
         <div className="page-content">
-          {page === "portfolio" && <><div className="page-heading"><div><span className="eyebrow">Portfolio builder</span><h1>我的组合</h1></div><p>建立资产配置，作为回测和优化的统一起点。</p></div><PortfolioEditor key={editorVersion} positions={positions} onChange={handlePositionsChange} name={portfolioName} onNameChange={handleNameChange} saved={portfolios} activeId={activePortfolioId} onSelect={selectPortfolio} onCreateNew={createPortfolioDraft} onSaved={handleEditorSaved} onDeleted={handlePortfolioDeleted} /></>}
+          <Suspense fallback={<p role="status">正在打开工作区…</p>}>
+          {labVisited && <div hidden={page !== 'lab'}><Lab current={{name:portfolioName, positions}} portfolios={portfolios} onSaved={storePortfolio}/></div>}
+          {page === 'portfolio' && <PortfolioEditor key={editorVersion} positions={positions} onChange={handlePositionsChange} name={portfolioName} onNameChange={handleNameChange} saved={portfolios} activeId={activePortfolioId} onSelect={selectPortfolio} onCreateNew={createPortfolioDraft} onSaved={handleEditorSaved} onDeleted={handlePortfolioDeleted}
+            libraryTarget={compact || collapsed ? null : library} onExplore={() => navigate('lab')}
+            onBacktest={() => {setReopenedBacktest(null); navigate('backtest');}} />}
           {page === "backtest" && <BacktestWorkspace key={reopenedBacktest?.id || "new"} positions={positions} portfolioName={portfolioName} portfolios={portfolios} activePortfolioId={activePortfolioId} onPortfolioSelect={selectPortfolio} initialJob={reopenedBacktest} />}
-          {page === "optimize" && <OptimizationWorkspace key={reopenedOptimization?.id || "new"} positions={positions} portfolioName={portfolioName} portfolios={portfolios} activePortfolioId={activePortfolioId} onPortfolioSelect={selectPortfolio} onPortfolioSaved={storePortfolio} initialJob={reopenedOptimization} />}
+           {page === "optimize" && <OptimizationWorkspace key={reopenedOptimization?.id || "new"} positions={positions} portfolioName={portfolioName} portfolios={portfolios} activePortfolioId={activePortfolioId} onPortfolioSelect={selectPortfolio} onPortfolioSaved={storePortfolio} initialJob={reopenedOptimization} />}
+           {page === "compare" && <ComparisonWorkspace portfolios={portfolios} />}
           {page === "data" && <div className="data-page">
-            <div className="page-heading"><div><span className="eyebrow">Local data</span><h1>数据与运行记录</h1></div><button className="primary-button" onClick={refresh} disabled={["PENDING", "RUNNING"].includes(refreshJob?.status || "")}><RefreshCw size={16} className={refreshJob?.status === "RUNNING" ? "spin" : ""} />同步资产</button></div>
+            <div className="page-heading"><h1>数据与运行记录</h1><button className="primary-button" onClick={refresh} disabled={["PENDING", "RUNNING"].includes(refreshJob?.status || "")}><RefreshCw size={16} className={refreshJob?.status === "RUNNING" ? "spin" : ""} />同步资产</button></div>
             <section className="data-status-band"><div><Activity size={21} /><span>资产主数据</span><strong>{assetCount.toLocaleString()}</strong><small>AKShare · 腾讯优先 · 新浪备用</small></div><div><Database size={21} /><span>同步状态</span><strong>{refreshJob?.status === "RUNNING" ? `${refreshJob.progress}%` : refreshJob?.status === "PENDING" ? "排队中" : refreshJob?.status === "FAILED" ? "失败" : refreshJob?.status === "CANCELLED" ? "已取消" : refreshJob?.status === "ABANDONED" ? "已中断" : "可用"}</strong><small>{refreshJob?.message || "历史行情按需缓存"}</small></div></section>
             {loadingError && <div className="inline-message error" role="alert">{loadingError}</div>}
             <section className="run-history"><header><h2>最近分析</h2><span>{runs.length} 条记录</span></header>{runs.length === 0 ? <p className="muted">完成回测或优化后会保留在这里</p> : <div className="history-table">{runs.map((run) => <button key={run.id} onClick={() => void openRun(run.job_id)} title="打开本次分析"><span className={`run-kind ${run.kind.toLowerCase()}`}>{run.kind === "BACKTEST" ? "回测" : "优化"}</span><strong>{run.title}</strong><span>{new Date(run.created_at).toLocaleString("zh-CN")}</span><b>{run.summary.cagr !== undefined ? `${(run.summary.cagr * 100).toFixed(1)}%` : "—"}</b></button>)}</div>}</section>
           </div>}
+          </Suspense>
         </div>
       </div>
     </div>

@@ -17,6 +17,8 @@ from .database import DatabaseValidationError, PortfolioConflictError, create_da
 from .schemas import (
     AssetType,
     BacktestRequest,
+    ComparisonRequest,
+    LabRequest,
     OptimizationRequest,
     Portfolio,
     PortfolioCreate,
@@ -26,6 +28,7 @@ from .schemas import (
 from .services.backtest import BacktestConfig, run_backtest
 from .services.data_service import MarketDataService
 from .services.jobs import JobManager, JobQueueFull
+from .services.lab import prepare_lab
 from .services.optimizer import (
     FAMILY_OBJECTIVES,
     OptimizationService,
@@ -180,6 +183,13 @@ def delete_portfolio(portfolio_id: str) -> None:
         raise HTTPException(404, "组合不存在")
 
 
+@app.post("/api/lab", status_code=202)
+def load_lab(request: LabRequest) -> dict[str, str]:
+    return {"job_id": jobs.submit(
+        "LAB", request.model_dump(mode="json"), lambda progress: prepare_lab(market_data, request, progress),
+    )}
+
+
 @app.post("/api/backtests", status_code=202)
 def create_backtest(request: BacktestRequest) -> dict[str, str]:
     def operation(progress):
@@ -190,14 +200,50 @@ def create_backtest(request: BacktestRequest) -> dict[str, str]:
         result = run_backtest(
             prices, benchmark, {item.asset_id: item.weight for item in request.positions},
             {asset["id"]: AssetType(asset["asset_type"]) for asset in assets},
-            BacktestConfig(request.initial_capital, request.rebalance, request.risk_free_rate, request.fees),
+            BacktestConfig(
+                request.initial_capital, request.rebalance, request.risk_free_rate, request.fees,
+                request.recurring_investment,
+            ),
         )
         progress(90, "正在整理分析结果")
         return result
 
-    title = "组合回测"
+    title = "定投回测" if request.recurring_investment and request.recurring_investment.enabled else "组合回测"
     job_id = jobs.submit("BACKTEST", request.model_dump(mode="json"), operation, title)
     return {"job_id": job_id}
+
+
+@app.post("/api/comparisons", status_code=202)
+def create_comparison(request: ComparisonRequest) -> dict[str, str]:
+    """Run several portfolio snapshots over the same market window."""
+    def operation(progress):
+        all_positions = []
+        seen = set()
+        for portfolio in request.portfolios:
+            for position in portfolio.positions:
+                if position.asset_id not in seen:
+                    all_positions.append(position)
+                    seen.add(position.asset_id)
+        prices, benchmark, assets = market_data.load_price_matrix(
+            all_positions, request.benchmark_id, request.start_date, request.end_date, progress,
+        )
+        asset_types = {asset["id"]: AssetType(asset["asset_type"]) for asset in assets}
+        config = BacktestConfig(request.initial_capital, request.rebalance, request.risk_free_rate, request.fees)
+        results = []
+        for index, portfolio in enumerate(request.portfolios, start=1):
+            progress(45 + int(index / len(request.portfolios) * 45), f"正在计算组合 {portfolio.name}")
+            result = run_backtest(
+                prices, benchmark,
+                {item.asset_id: item.weight for item in portfolio.positions},
+                asset_types, config,
+            )
+            results.append({"name": portfolio.name, "metrics": result["metrics"], "performance": result["performance"]})
+            if index == 1:
+                effective_start = result["effective_start"]
+                effective_end = result["effective_end"]
+        return {"effective_start": effective_start, "effective_end": effective_end, "benchmark_id": request.benchmark_id, "portfolios": results}
+
+    return {"job_id": jobs.submit("COMPARISON", request.model_dump(mode="json"), operation, "多组合比较")}
 
 
 @app.get("/api/optimizer/options")

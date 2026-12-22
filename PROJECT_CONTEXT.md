@@ -15,7 +15,7 @@
 
 ## 本地运行
 
-项目根目录：`/Users/carlos/Documents/项目/Portfolios_Chinese`
+项目根目录：包含 `Makefile` 的目录。
 
 常用命令：
 
@@ -80,7 +80,9 @@ make serve
 
 ## 产品功能
 
-应用左侧有四个主工作区：
+应用左侧有五个主工作区：
+
+- 实验室：`frontend/src/lab/Lab.tsx` 接入模拟、CSV 和组合行情，串联入场窗口、盲测、拆解与方案复核。`POST /api/lab` 创建 LAB 任务，由 `backend/app/services/lab.py` 对齐真实报价。`frontend/build-offline.mjs` 可生成独立单文件版。
 
 - 组合：搜索 A 股/ETF/LOF，创建、保存、加载、删除组合，维护目标权重。
 - 回测：选择组合、日期、初始资金、调仓频率、基准、无风险利率和交易摩擦，运行历史回测。

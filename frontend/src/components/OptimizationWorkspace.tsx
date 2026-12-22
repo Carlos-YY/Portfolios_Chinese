@@ -5,6 +5,8 @@ import { useJobRunner } from "../hooks";
 import type { Job, OptimizationResult, Portfolio, Position } from "../types";
 import { OptimizationResults } from "./Charts";
 import { EmptyState, JobProgress, SelectField, SwitchField } from "./ui";
+import { DateField } from "./DateField";
+import { PositionPreview } from './PositionPreview';
 
 const today = new Date().toISOString().slice(0, 10);
 const yearsAgo = (years: number) => { const value = new Date(); value.setFullYear(value.getFullYear() - years); return value.toISOString().slice(0, 10); };
@@ -241,7 +243,7 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
   return (
     <div className="workspace-grid optimization-grid">
       <aside className="settings-panel">
-        <div className="settings-title"><span className="eyebrow">Portfolio optimizer</span><h2>组合优化</h2></div>
+        <div className="settings-title"><h1>组合优化</h1></div>
         <section className="backtest-portfolio-picker optimization-portfolio-picker" aria-label="选择优化组合">
           <header><span className="field-label">优化组合</span><small>{portfolios.length} 个已保存</small></header>
           {portfolios.length ? <div className="backtest-portfolio-list">
@@ -259,10 +261,10 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
         {family === "HRP" && <SelectField label="聚类方法" value={hrpLinkage} onChange={setHrpLinkage} options={[{ value: "single", label: "单链" }, { value: "complete", label: "全链" }, { value: "average", label: "平均链" }]} />}
         <div className="setting-divider" />
         <div className="field-grid two">
-          <label className="field"><span>分析开始</span><input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} /></label>
-          <label className="field"><span>分析结束</span><input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} /></label>
+          <label className="field"><span>分析开始</span><DateField ariaLabel="分析开始" value={startDate} onChange={setStartDate} /></label>
+          <label className="field"><span>分析结束</span><DateField ariaLabel="分析结束" value={endDate} onChange={setEndDate} /></label>
         </div>
-        <label className="field"><span>首次优化日期</span><input type="date" value={optimizationDate} onChange={(event) => setOptimizationDate(event.target.value)} /></label>
+        <label className="field"><span>首次优化日期</span><DateField ariaLabel="首次优化日期" value={optimizationDate} onChange={setOptimizationDate} /></label>
         <SelectField label="数据使用模式" value={analysisMode} onChange={setAnalysisMode} options={[
           { value: "OUT_OF_SAMPLE", label: "样本外（推荐）" },
           { value: "IN_SAMPLE", label: "样本内（仅研究，可能过拟合）" },
@@ -308,9 +310,11 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
           </div> : <p className="muted compact">启用至少一个资产观点后，Black-Litterman 才会融合主观收益判断。</p>}
         </div>}
         {estimatedLoad && <div className="inline-message warning">资产数或尾部模型窗口较大，计算可能需要较长时间。</div>}
+        <div className="run-actions">
         <button className="run-button" onClick={submit} disabled={positions.length < 2 || ["PENDING", "RUNNING"].includes(job?.status || "")}><Play size={17} fill="currentColor" />开始优化</button>
         {(["PENDING", "RUNNING"].includes(job?.status || "")) && <button type="button" className="secondary-button" onClick={() => void cancel()}>取消任务</button>}
         {(localError || error) && <div className="inline-message error" role="alert">{localError || error}</div>}
+        </div>
       </aside>
       {family === "BLACK_LITTERMAN" && blDialogOpen && <div className="modal-backdrop">
         <div ref={dialogRef} className="bl-dialog" role="dialog" aria-modal="true" aria-labelledby="bl-dialog-title" tabIndex={-1}>
@@ -341,7 +345,10 @@ export function OptimizationWorkspace({ positions, portfolioName, portfolios, ac
       </div>}
       <main className="analysis-pane">
         {job && (job.status === "PENDING" || job.status === "RUNNING") && <JobProgress progress={job.progress} message={job.message} />}
-        {job?.status === "COMPLETED" && job.result ? <OptimizationResults result={job.result} positions={positions} onSave={save} saving={saving} /> : !job && <EmptyState icon={<SlidersHorizontal size={28} />} title="选择优化策略" detail="至少添加两项资产，再配置目标和训练窗口" />}
+        {job?.status === 'COMPLETED' && job.result ? <OptimizationResults result={job.result} positions={positions} onSave={save} saving={saving} /> :
+          !job && (positions.length >= 2 ? <PositionPreview name={portfolioName} positions={positions}
+            detail={`以当前权重为对照，使用${familyOptions.find(item => item.value === family)?.label}策略，目标为${objectiveMap[family].find(item => item.value === objective)?.label ?? objectiveMap[family][0].label}。`}/> :
+            <EmptyState icon={<SlidersHorizontal size={28}/>} title="选择优化策略" detail="至少添加两项资产，再配置目标和训练窗口"/>)}
         {saveMessage && <div role={saveMessage.includes("已保存") ? "status" : "alert"} className={saveMessage.includes("已保存") ? "toast success" : "toast error"}>{saveMessage}</div>}
       </main>
     </div>

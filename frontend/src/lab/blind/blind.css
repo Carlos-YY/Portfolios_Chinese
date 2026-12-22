@@ -1,0 +1,116 @@
+.blind-lab {
+  display: grid; gap: var(--lab-gap); min-width: 0; grid-template-columns: minmax(0, 1fr);
+  container: blind / inline-size; scroll-margin-top: 78px;
+}
+.blind-lab .lab-card { min-width: 0; }
+.blind-lab h3 { font-size: 19px; font-weight: 700; line-height: 1.4; margin-top: 9px; }
+.blind-lab small { display: block; font-size: 12px; color: var(--muted); }
+.blind-error { color: var(--red); }
+.blind-between, .blind-actions, .blind-phases, .blind-badge, .blind-presets, .blind-chips {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.blind-between { justify-content: space-between; }
+.blind-badge { width: fit-content; color: var(--teal); font-size: 13px; }
+.blind-lab .blind-launch {
+  display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(270px, 1fr); align-items: center;
+  padding: clamp(20px, 4cqi, 52px); gap: 5cqi;
+}
+.blind-launch h3 { font-size: clamp(21px, 2.4cqi, 28px); margin: 16px 0 12px; font-weight: 600; }
+.blind-launch p:not(.lab-note) { color: var(--muted); max-width: 36em; font-size: 14px; line-height: 1.9; }
+.blind-phases { margin-top: 26px; font-size: 13px; }
+.blind-phases svg { opacity: .65; }
+.blind-start, .blind-ticket { display: grid; gap: 12px; }
+.blind-lengths { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.blind-lengths button, .blind-presets button {
+  border: 1px solid var(--line); border-radius: 10px; text-align: left; font-size: 13px;
+}
+.blind-lengths button { padding: 14px; position: relative; }
+.blind-lengths svg { position: absolute; right: 10px; top: 12px; }
+.blind-lengths b { display: block; font-size: 16px; margin-top: 4px; }
+.blind-lengths button:enabled:hover, .blind-presets button:hover { background: var(--hover); }
+.blind-lengths button[aria-pressed=true], .blind-presets button:active { background: var(--accent-soft); color: var(--teal); border-color: var(--teal); }
+.blind-lab :is(.blind-ticket,.blind-start) .lab-btn { width: 100%; min-height: 42px; justify-content: center; }
+.blind-status { display: grid; grid-template-columns: 1.25fr 1.25fr 1fr 1fr 1fr; align-items: center; gap: 14px; }
+.blind-status b, .blind-legend b { display: block; font-size: clamp(16px, 2cqi, 22px); font-weight: 600; margin-top: 4px; overflow-wrap: anywhere; }
+.blind-track { display: flex; gap: 3px; margin-top: 8px; max-width: 150px; }
+.blind-track i { flex: 1; height: 4px; border-radius: 4px; background: var(--line); }
+.blind-track i[data-state=done] { background: var(--teal); }
+.blind-track i[data-state=now] { background: color-mix(in srgb, var(--teal), var(--line) 55%); animation: blind-step .28s var(--ease); transform-origin: left; }
+@keyframes blind-step { from { transform: scaleX(.05); } }
+.blind-grid { display: grid; gap: var(--lab-gap); grid-template-columns: minmax(0, 1fr) minmax(294px, 32%); align-items: start; }
+.blind-assets { margin-top: 12px; max-height: 490px; overflow: auto; }
+.blind-row {
+  display: grid; grid-template-columns: minmax(75px, 1fr) minmax(50px, 1.1fr) 68px 62px 70px;
+  align-items: center; gap: 10px; font-size: 13px; min-height: 60px; text-align: right; border-bottom: 1px solid var(--line);
+}
+.blind-row:last-child { border: 0; }
+.blind-row > :first-child { text-align: left; min-width: 0; }
+.blind-row :is(strong,small) { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.blind-spark { height: 30px; width: 100%; }
+.blind-columns { color: var(--muted); min-height: 36px; position: sticky; top: 0; background: var(--paper); z-index: 1; }
+.blind-columns span:nth-child(2) { text-align: center; }
+.blind-row input[type=number] { width: 100%; text-align: right; padding: 5px; appearance: textfield; }
+.blind-row input::-webkit-inner-spin-button, .blind-row input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.blind-row input:focus-visible { outline-offset: -2px; }
+.blind-row:not(.blind-columns):is(:hover,:focus-within) { background: var(--soft); }
+.blind-ticket { gap: 10px; }
+.blind-presets { gap: 5px; }
+.blind-presets button { display: flex; align-items: center; gap: 4px; justify-content: center; padding: 7px 3px; flex: 1; white-space: nowrap; border-radius: 8px; }
+.blind-presets button:first-child { flex: 1.3; }
+.blind-balance, .blind-last { padding: 14px; background: var(--soft); border-radius: 10px; font-size: 13px; line-height: 1.75; }
+.blind-bar { height: 6px; border-radius: 6px; overflow: hidden; background: var(--line); margin: 10px 0; }
+.blind-bar i { display: block; height: 100%; background: var(--teal); transition: width .28s var(--ease); }
+.blind-last { color: var(--muted); }
+.blind-legend { display: grid; grid-template-columns: repeat(3, 1fr); margin: 18px 0 8px; gap: 8px; }
+.blind-legend i { display: inline-block; width: 8px; height: 8px; margin-right: 5px; border-radius: 2px; }
+.blind-effects > div { padding: 14px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.blind-effects h3 { margin-bottom: 15px; }
+.blind-effects p { margin-top: 5px; }
+.blind-log > .blind-between { margin-bottom: 12px; }
+.blind-log details { border-top: 1px solid var(--line); }
+.blind-log summary {
+  display: grid; grid-template-columns: 1fr .8fr 1.3fr 1fr 16px; align-items: center;
+  cursor: pointer; padding: 14px 0; gap: 6px; font-size: 13px;
+}
+.blind-log summary::-webkit-details-marker { display: none; }
+.blind-log summary span:nth-last-child(2) { text-align: right; font-weight: 650; }
+.blind-log summary:hover { color: var(--teal); }
+.blind-log details[open] svg { transform: rotate(90deg); }
+.blind-chips { padding: 10px 0 15px; }
+.blind-chips span { font-size: 12px; background: var(--soft); border-radius: 6px; padding: 5px 8px; overflow-wrap: anywhere; }
+.blind-log > p { margin-top: 10px; }
+@container blind (max-width: 830px) {
+  .blind-grid { grid-template-columns: minmax(0, 1fr); }
+  .blind-ticket { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .blind-ticket > :not(button) { grid-column: 1 / -1; }
+}
+@container blind (max-width: 650px) {
+  .blind-lab .blind-launch { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+  .blind-phases { margin-top: 14px; gap: 4px; font-size: 12px; }
+  .blind-status { grid-template-columns: 1.3fr 1fr; gap: 10px; }
+  .blind-status > div:first-child { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .blind-status h3 { margin: 0; font-size: 16px; }
+  .blind-track { flex-basis: 100%; max-width: none; margin: 0; }
+  .blind-row { gap: 5px; grid-template-columns: minmax(58px, 1fr) minmax(30px, 1fr) 58px 54px 58px; font-size: 11px; }
+  .blind-legend { gap: 4px; }
+  .blind-log summary { gap: 4px; font-size: 12px; grid-template-columns: 1fr .55fr 1.3fr 1fr 14px; }
+}
+@container blind (max-width: 430px) {
+  .blind-lab .lab-card { padding: 12px; }
+  .blind-row { grid-template-columns: minmax(60px, 1fr) 58px 51px 56px; grid-template-rows: auto auto; padding: 7px 0; gap: 2px 5px; }
+  .blind-columns { grid-template-rows: auto; }
+  .blind-row > :nth-child(2) { grid-column: 1; grid-row: 2; }
+  .blind-columns > :nth-child(2), .blind-row small { display: none; }
+  .blind-row > :nth-child(n+3) { grid-row: 1 / -1; }
+  .blind-spark { height: 22px; max-width: 115px; }
+  .blind-log summary { grid-template-columns: 52px 27px 1fr auto 14px; font-size: 11px; }
+  .blind-actions { gap: 5px; }
+  .blind-lab .blind-actions .lab-btn { padding-inline: 7px; }
+  .blind-reveal h3 { font-size: 16px; }
+}
+@container blind (max-width: 320px) {
+  .blind-ticket { grid-template-columns: minmax(0, 1fr); }
+  .blind-presets button { font-size: 12px; }
+  .blind-legend { grid-template-columns: 1fr; }
+  .blind-legend > div { display: flex; align-items: center; justify-content: space-between; }
+}
