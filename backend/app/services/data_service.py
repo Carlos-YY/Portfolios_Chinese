@@ -7,7 +7,7 @@ import random
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,43 @@ class MarketDataService:
         key = str(path.resolve())
         with self._cache_locks_guard:
             return self._cache_locks.setdefault(key, threading.Lock())
+
+    @staticmethod
+    def _merge_ranges(ranges: list[tuple[date, date]]) -> list[tuple[date, date]]:
+        merged: list[tuple[date, date]] = []
+        for start, end in sorted(ranges):
+            if start > end:
+                continue
+            if merged and start <= merged[-1][1] + timedelta(days=1):
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return merged
+
+    @classmethod
+    def _missing_ranges(
+        cls,
+        start: date,
+        end: date,
+        covered: list[tuple[date, date]],
+    ) -> list[tuple[date, date]]:
+        missing: list[tuple[date, date]] = []
+        cursor = start
+        for covered_start, covered_end in cls._merge_ranges(covered):
+            if covered_end < cursor:
+                continue
+            if covered_start > end:
+                break
+            if covered_start > cursor:
+                gap_end = min(end, covered_start - timedelta(days=1))
+                if cursor <= gap_end:
+                    missing.append((cursor, gap_end))
+            cursor = max(cursor, covered_end + timedelta(days=1))
+            if cursor > end:
+                break
+        if cursor <= end:
+            missing.append((cursor, end))
+        return missing
 
     @staticmethod
     def _atomic_write_parquet(frame: pd.DataFrame, path: Path) -> None:
@@ -182,38 +219,88 @@ class MarketDataService:
                         path.unlink(missing_ok=True)
             if not cached.empty:
                 cached["date"] = pd.to_datetime(cached["date"])
-                covers = cached["date"].min().date() <= start and cached["date"].max().date() >= end
-                if covers and not force:
-                    return self._slice(cached, start, end)
 
-            frame, provider = self._fetch_history(asset, start, end)
-            if frame.empty:
+            metadata_path = path.with_suffix(".meta.json")
+            metadata: dict[str, Any] = {}
+            if metadata_path.exists():
+                try:
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    metadata = {}
+
+            # Coverage is persisted as exact date ranges (including provider
+            # holidays that legitimately returned no rows). Older cache files
+            # fall back to their observed date span.
+            if cached.empty:
+                coverage: list[tuple[date, date]] = []
+            else:
+                recorded = metadata.get("coverage_ranges")
+                if isinstance(recorded, list) and recorded:
+                    try:
+                        coverage = [
+                            (date.fromisoformat(item[0]), date.fromisoformat(item[1]))
+                            for item in recorded
+                        ]
+                    except (TypeError, ValueError, IndexError):
+                        coverage = [
+                            (cached["date"].min().date(), cached["date"].max().date())
+                        ]
+                else:
+                    coverage = [(cached["date"].min().date(), cached["date"].max().date())]
+
+            # Every feature (backtest, optimization, laboratory, ...) goes
+            # through this method. Reuse all covered ranges and request only
+            # the gaps between them, not the full requested history again.
+            missing_ranges = [(start, end)] if force else self._missing_ranges(start, end, coverage)
+            if not missing_ranges and not cached.empty:
+                return self._slice(cached, start, end)
+
+            fetched: list[pd.DataFrame] = []
+            providers: list[str] = []
+            for range_start, range_end in missing_ranges:
+                frame, provider = self._fetch_history(asset, range_start, range_end)
+                if frame.empty:
+                    continue
+                # Sina's fund endpoint does not accept a date range. Clip it to
+                # the missing edge before merging into the saved panel.
+                frame = frame.copy()
+                frame["date"] = pd.to_datetime(frame["date"])
+                frame = frame.loc[
+                    (frame["date"].dt.date >= range_start) & (frame["date"].dt.date <= range_end)
+                ]
+                if not frame.empty:
+                    fetched.append(frame)
+                    providers.append(provider)
+
+            if not fetched:
                 if not cached.empty:
                     fallback = self._slice(cached, start, end)
                     if not fallback.empty:
                         return fallback
                 raise MarketDataError(f"{asset['name']} 在所选日期内没有行情")
 
-            # Sina's fund endpoint does not accept a date range. Clip immediately
-            # so requested windows and the local cache stay bounded.
-            frame = frame.copy()
-            frame["date"] = pd.to_datetime(frame["date"])
-            frame = frame.loc[(frame["date"].dt.date >= start) & (frame["date"].dt.date <= end)]
-            if frame.empty:
-                raise MarketDataError(f"{asset['name']} 在所选日期内没有行情")
+            frame = pd.concat(fetched, ignore_index=True)
             combined = pd.concat([cached, frame], ignore_index=True) if not cached.empty else frame
             combined["date"] = pd.to_datetime(combined["date"])
             combined = combined.sort_values("date").drop_duplicates("date", keep="last")
             self._atomic_write_parquet(combined, path)
-            metadata_path = path.with_suffix(".meta.json")
+            coverage = self._merge_ranges([*coverage, *missing_ranges])
             metadata = json.dumps({
                 "asset_id": asset_id,
-                "provider": provider,
+                "provider": providers[-1],
                 "adjust": "hfq",
                 "fetched_at": datetime.now(UTC).isoformat(),
                 "rows": int(len(combined)),
                 "start": combined["date"].min().strftime("%Y-%m-%d"),
                 "end": combined["date"].max().strftime("%Y-%m-%d"),
+                "fetched_ranges": [
+                    [range_start.isoformat(), range_end.isoformat()]
+                    for range_start, range_end in missing_ranges
+                ],
+                "coverage_ranges": [
+                    [range_start.isoformat(), range_end.isoformat()]
+                    for range_start, range_end in coverage
+                ],
             }, ensure_ascii=False)
             temporary_metadata = metadata_path.with_name(
                 f".{metadata_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"

@@ -1,22 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Equal, Plus, Save, Search, Trash2 } from "lucide-react";
+import { createPortal } from 'react-dom';
+import { ArrowRight, Check, Equal, FlaskConical, Layers, Pencil, Plus, Save, Search, Trash2 } from "lucide-react";
+import { AllocationRing, assetColor } from './AllocationRing';
 import { api } from "../api";
 import type { Asset, Portfolio, Position } from "../types";
-import { EmptyState } from "./ui";
 
 const typeNames = { A_STOCK: "A股", ETF: "ETF", LOF: "LOF", INDEX: "指数" } as const;
 
-function WeightField({ value, onChange }: { value: number; onChange: (weight: number) => void }) {
-  const [draft, setDraft] = useState((value * 100).toFixed(1));
-  const focused = useRef(false);
-  useEffect(() => {
-    if (!focused.current) setDraft((value * 100).toFixed(1));
-  }, [value]);
+function WeightField({ id, value, onChange }: { id: string; value: number; onChange: (weight: number) => void }) {
+  // Only keep unformatted input during an edit. Equalizing must update every row synchronously.
+  const [draft, setDraft] = useState<string | null>(null);
   return (
     <label className="weight-input">
       <input
-        type="number" min="0" max="100" step="0.1" value={draft} aria-label="目标权重"
-        onFocus={() => { focused.current = true; }}
+        id={id} type="number" min="0" max="100" step="0.1" value={draft ?? (value * 100).toFixed(1)} aria-label="目标权重"
         onChange={(event) => {
           const raw = event.target.value;
           setDraft(raw);
@@ -25,17 +22,7 @@ function WeightField({ value, onChange }: { value: number; onChange: (weight: nu
             onChange(Math.max(0, Math.min(100, percent)) / 100);
           }
         }}
-        onBlur={() => {
-          focused.current = false;
-          const percent = Number(draft);
-          if (draft.trim() === "" || !Number.isFinite(percent)) {
-            setDraft((value * 100).toFixed(1));
-          } else {
-            const next = Math.max(0, Math.min(100, percent));
-            setDraft(next.toFixed(1));
-            onChange(next / 100);
-          }
-        }}
+        onBlur={() => setDraft(null)}
       />
       <span>%</span>
     </label>
@@ -44,6 +31,7 @@ function WeightField({ value, onChange }: { value: number; onChange: (weight: nu
 
 export function PortfolioEditor({
   positions, onChange, name, onNameChange, saved, activeId, onSelect, onCreateNew, onSaved, onDeleted,
+  libraryTarget, onExplore, onBacktest,
 }: {
   positions: Position[];
   onChange: (positions: Position[]) => void;
@@ -55,6 +43,9 @@ export function PortfolioEditor({
   onCreateNew: () => void;
   onSaved: (portfolio: Portfolio) => void;
   onDeleted: (portfolioId: string) => void;
+  libraryTarget?: HTMLElement | null;
+  onExplore?: () => void;
+  onBacktest?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Asset[]>([]);
@@ -64,8 +55,14 @@ export function PortfolioEditor({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [highlighted, highlight] = useState<string | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const total = useMemo(() => positions.reduce((sum, item) => sum + item.weight, 0), [positions]);
+  const balanced = Math.abs(total - 1) <= 0.0001;
+
+  useEffect(() => {
+    if (query) document.getElementById(`asset-option-${results[activeIndex]?.id}`)?.scrollIntoView?.({block: 'nearest'});
+  }, [activeIndex, results, query]);
 
   useEffect(() => {
     const normalized = query.trim();
@@ -93,6 +90,7 @@ export function PortfolioEditor({
 
   const add = (asset: Asset) => {
     if (positions.some((item) => item.asset_id === asset.id)) return;
+    setMessage(null);
     onChange(equalize([...positions, {
       asset_id: asset.id, code: asset.code, name: asset.name, asset_type: asset.asset_type, weight: 0,
     }]));
@@ -102,6 +100,8 @@ export function PortfolioEditor({
   };
 
   const remove = (assetId: string) => {
+    setMessage(null);
+    highlight(null);
     const next = positions.filter((item) => item.asset_id !== assetId);
     onChange(next.length ? equalize(next) : []);
   };
@@ -125,6 +125,8 @@ export function PortfolioEditor({
   };
 
   const load = (portfolio: Portfolio) => {
+    setQuery('');
+    highlight(null);
     setConfirmDeleteId(null);
     setMessage(null);
     onSelect(portfolio);
@@ -145,18 +147,14 @@ export function PortfolioEditor({
     }
   };
 
-  return (
-    <div className="portfolio-layout">
-      <aside className="saved-list">
-        <div className="section-heading">
-          <div><span>组合库</span><strong>{saved.length}</strong></div>
-          <button className="new-portfolio-button" onClick={onCreateNew}><Plus size={14} />新建组合</button>
-        </div>
+  const library = (
+      <section className="saved-list" aria-label="组合库">
+        <h2>组合库 <span>{saved.length}</span></h2>
         {saved.length === 0 ? <p className="muted compact">保存的组合会出现在这里</p> : saved.map((portfolio) => (
           <div key={portfolio.id} className={portfolio.id === activeId ? "saved-entry active" : "saved-entry"}>
             <div className="saved-entry-row">
               <button className="saved-item" onClick={() => load(portfolio)} aria-pressed={portfolio.id === activeId}>
-                <strong>{portfolio.name}</strong><span>{portfolio.positions.length} 项资产</span>
+                <Layers size={16}/><strong title={portfolio.name}>{portfolio.name}</strong><span>{portfolio.positions.length} 项资产</span>
               </button>
               <button className="saved-delete-button" title="删除组合" aria-label={`删除组合 ${portfolio.name}`} onClick={() => setConfirmDeleteId(portfolio.id)}><Trash2 size={14} /></button>
             </div>
@@ -167,20 +165,36 @@ export function PortfolioEditor({
             </div>}
           </div>
         ))}
-      </aside>
+      </section>
+  );
+
+  return (
+    <main className="portfolio-page">
+      <div className="page-heading">
+        <h1>我的组合</h1>
+        <button className="secondary-button" onClick={onCreateNew}><Plus size={17}/>新建组合</button>
+      </div>
+      {libraryTarget ? createPortal(library, libraryTarget) : saved.length > 0 && library}
+      <div className="portfolio-layout">
       <div className="portfolio-tool">
         <div className="portfolio-title-row">
-          <input className="title-input" value={name} onChange={(event) => onNameChange(event.target.value)} aria-label="组合名称" />
+          <label className="title-editor">
+            <input className="title-input" value={name} placeholder="输入组合名称" onChange={(event) => {setMessage(null); onNameChange(event.target.value);}} aria-label="组合名称" />
+            <Pencil size={14}/>
+          </label>
           <div className="toolbar-actions">
-            <button className="icon-button" title="等权分配" aria-label="等权分配" onClick={() => positions.length && onChange(equalize(positions))}><Equal size={18} /></button>
-            <button className="primary-button" disabled={saving || !positions.length || Math.abs(total - 1) > 0.0001} onClick={save}><Save size={16} />{saving ? "保存中" : "保存"}</button>
+            <button className="secondary-button equalize" disabled={positions.length < 2} title="等权分配" aria-label="等权分配" onClick={() => {setMessage(null); onChange(equalize(positions));}}><Equal size={16} /><span>等权分配</span></button>
+            <button className="primary-button" disabled={saving || !balanced} onClick={save}><Save size={15} />{saving ? "保存中" : "保存"}</button>
           </div>
         </div>
-        <div className="asset-search">
+        <div className="asset-search" onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setQuery('');
+        }}>
           <Search size={17} />
           <input
             ref={searchInput} value={query} onChange={(event) => { setQuery(event.target.value); setActiveIndex(0); }}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
               if (event.key === "ArrowDown") {
                 event.preventDefault();
                 setActiveIndex((index) => results.length ? Math.min(index + 1, results.length - 1) : 0);
@@ -195,16 +209,18 @@ export function PortfolioEditor({
                 setResults([]);
               }
             }}
-            placeholder="输入代码前缀或资产名称" aria-label="搜索资产" autoComplete="off"
-            role="combobox" aria-expanded={Boolean(query.trim() && searchStatus !== "searching")} aria-controls="asset-search-results"
+            placeholder="搜索资产名称或代码" aria-label="搜索资产" autoComplete="off"
+            role="combobox" aria-expanded={Boolean(query.trim() && ['done','error'].includes(searchStatus))} aria-controls="asset-search-results"
             aria-activedescendant={results[activeIndex] ? `asset-option-${results[activeIndex].id}` : undefined}
           />
+          {!query && <span className="search-scope">A 股、ETF、LOF</span>}
           {searchStatus === "searching" && <span className="muted">检索中</span>}
           {query.trim() && searchStatus !== "searching" && (results.length > 0 || searchStatus === "done" || searchStatus === "error") && (
             <div className="search-results" id="asset-search-results" role="listbox" aria-label="资产搜索结果">
               {results.length > 0 ? results.map((asset, index) => (
                 <button
                   key={asset.id} id={`asset-option-${asset.id}`} role="option" aria-selected={index === activeIndex}
+                  onMouseDown={e => e.preventDefault()}
                   onMouseEnter={() => setActiveIndex(index)}
                   onClick={() => add(asset)} disabled={positions.some((item) => item.asset_id === asset.id)}
                 >
@@ -217,25 +233,44 @@ export function PortfolioEditor({
           )}
         </div>
         {positions.length === 0 ? (
-          <div className="empty-state-trigger" role="button" tabIndex={0} aria-label="添加组合资产" onClick={focusSearch} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); focusSearch(); } }}>
-            <EmptyState icon={<Plus size={24} />} title="添加组合资产" detail="点击后输入代码前缀或名称，从 A 股、ETF 和 LOF 中选择" />
+          <div className="builder-empty">
+            <button onClick={focusSearch}><Plus size={18}/>添加组合资产</button>
+            <p>输入名称或代码，也可以从这些常用标的开始。</p>
+            <div>{[['沪深300 ETF', '510300'], ['中证500 ETF', '510500'], ['黄金 ETF', '518880']].map(([label, code]) => <button key={code} onClick={() => {setQuery(code); focusSearch();}}>{label}</button>)}</div>
           </div>
         ) : (
           <div className="position-table">
             <div className="position-head"><span>资产</span><span>类型</span><span>目标权重</span><span /></div>
-            {positions.map((item) => (
-              <div className="position-row" key={item.asset_id}>
-                <div><strong>{item.name}</strong><small>{item.code}</small></div>
+            {positions.map((item, index) => (
+              <div className="position-row" key={item.asset_id} data-active={highlighted === item.asset_id}
+                onMouseEnter={() => highlight(item.asset_id)} onMouseLeave={() => highlight(null)}
+                onFocus={() => highlight(item.asset_id)} onBlur={() => highlight(null)}>
+                <div className="asset-label"><i style={{background:assetColor(index)}}/><strong title={item.name}>{item.name}</strong><small>{item.code}</small></div>
                 <span className="asset-mark">{typeNames[item.asset_type]}</span>
-                <WeightField value={item.weight} onChange={(weight) => onChange(positions.map((position) => position.asset_id === item.asset_id ? { ...position, weight } : position))} />
+                <div className="weight-cell">
+                  <div className="weight-track"><i style={{width:`${item.weight * 100}%`, background:assetColor(index)}}/></div>
+                  <WeightField id={`weight-${item.asset_id}`} value={item.weight} onChange={(weight) => {
+                    setMessage(null);
+                    onChange(positions.map((position) => position.asset_id === item.asset_id ? { ...position, weight } : position));
+                  }} />
+                </div>
                 <button className="icon-button danger" title="移除资产" aria-label={`移除资产 ${item.name}`} onClick={() => remove(item.asset_id)}><Trash2 size={16} /></button>
               </div>
             ))}
-            <div className="weight-total"><span>权重合计</span><strong className={Math.abs(total - 1) < 0.0001 ? "valid" : "invalid"}>{(total * 100).toFixed(1)}%</strong></div>
+            <div className="weight-total" aria-live="polite"><span>权重合计</span><strong className={balanced ? 'valid' : 'invalid'}>{balanced && <Check size={16}/>}{(total * 100).toFixed(1)}%</strong></div>
           </div>
         )}
         {message && <div role={message.includes("已保存") || message.includes("已删除") ? "status" : "alert"} className={message.includes("已保存") || message.includes("已删除") ? "inline-message success" : "inline-message error"}>{message}</div>}
+        {positions.length > 0 && <div className="builder-footer">
+          <span className={balanced ? 'muted' : 'invalid'}>{balanced ? '增删资产时，所有权重将重新等分。' : `权重合计需为 100%，请${total > 1 ? '减少' : '增加'} ${Number((Math.abs(1 - total) * 100).toFixed(2))} 个百分点。`}</span>
+          {onBacktest && <button className="secondary-button" onClick={onBacktest} disabled={!balanced}>组合回测<ArrowRight size={16}/></button>}
+        </div>}
       </div>
-    </div>
+      <aside className="portfolio-insights">
+        <AllocationRing positions={positions} total={total} activeId={highlighted} highlight={highlight}/>
+        {onExplore && <button className="explore-lab" onClick={onExplore}><FlaskConical size={19}/>体验组合实验室<ArrowRight size={16}/></button>}
+      </aside>
+      </div>
+    </main>
   );
 }

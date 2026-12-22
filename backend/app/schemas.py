@@ -22,6 +22,15 @@ class RebalanceFrequency(StrEnum):
     YEARLY = "YEARLY"
 
 
+class RecurringInvestmentFrequency(StrEnum):
+    DAILY = "DAILY"
+    WEEKLY = "WEEKLY"
+    MONTHLY = "MONTHLY"
+    QUARTERLY = "QUARTERLY"
+    SEMIANNUAL = "SEMIANNUAL"
+    YEARLY = "YEARLY"
+
+
 class OptimizationMode(StrEnum):
     OUT_OF_SAMPLE = "OUT_OF_SAMPLE"
     IN_SAMPLE = "IN_SAMPLE"
@@ -141,6 +150,18 @@ class PortfolioUpdate(PortfolioCreate):
     expected_version: int = Field(ge=1)
 
 
+class LabRequest(PortfolioCreate):
+    positions: list[PortfolioPosition] = Field(min_length=1, max_length=30)
+    start_date: date
+    end_date: date
+
+    @model_validator(mode="after")
+    def validate_period(self) -> "LabRequest":
+        if not date(1990, 1, 1) <= self.start_date < self.end_date <= date.today():
+            raise ValueError("实验区间须在 1990 年至今天之间，且结束日期晚于开始日期")
+        return self
+
+
 class FeeConfig(BaseModel):
     enabled: bool = False
     commission_bps: float = Field(default=2.5, ge=0, le=100)
@@ -148,8 +169,38 @@ class FeeConfig(BaseModel):
     slippage_bps: float = Field(default=0.0, ge=0, le=100)
 
 
-class BacktestRequest(BaseModel):
+class RecurringInvestmentConfig(BaseModel):
+    """Optional cash contribution plan for a backtest."""
+
+    enabled: bool = False
+    amount: float = Field(default=0, ge=0, allow_inf_nan=False)
+    interval: int = Field(default=1, ge=1, le=3650, strict=True)
+    frequency: RecurringInvestmentFrequency = RecurringInvestmentFrequency.MONTHLY
+    first_date: date | None = None
+
+    @model_validator(mode="after")
+    def validate_amount(self) -> "RecurringInvestmentConfig":
+        if self.enabled and self.amount <= 0:
+            raise ValueError("启用定投时金额必须大于 0")
+        return self
+
+
+class ComparisonPortfolio(BaseModel):
+    """A portfolio snapshot supplied to the multi-portfolio comparison API."""
+    name: str = Field(min_length=1, max_length=80)
     positions: list[PortfolioPosition] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_weights(self) -> "ComparisonPortfolio":
+        if abs(sum(item.weight for item in self.positions) - 1) > 1e-5:
+            raise ValueError("组合权重合计必须为 100%")
+        if len({item.asset_id for item in self.positions}) != len(self.positions):
+            raise ValueError("组合中存在重复资产")
+        return self
+
+
+class ComparisonRequest(BaseModel):
+    portfolios: list[ComparisonPortfolio] = Field(min_length=2, max_length=20)
     start_date: date
     end_date: date
     initial_capital: float = Field(default=100_000, gt=0)
@@ -159,9 +210,36 @@ class BacktestRequest(BaseModel):
     fees: FeeConfig = Field(default_factory=FeeConfig)
 
     @model_validator(mode="after")
+    def validate_period(self) -> "ComparisonRequest":
+        if self.start_date >= self.end_date:
+            raise ValueError("结束日期必须晚于开始日期")
+        names = [portfolio.name for portfolio in self.portfolios]
+        if len(set(names)) != len(names):
+            raise ValueError("比较组合名称不能重复")
+        return self
+
+
+class BacktestRequest(BaseModel):
+    positions: list[PortfolioPosition] = Field(min_length=1, max_length=100)
+    start_date: date
+    end_date: date
+    initial_capital: float = Field(default=100_000, ge=0, allow_inf_nan=False)
+    rebalance: RebalanceFrequency = RebalanceFrequency.QUARTERLY
+    benchmark_id: str = "INDEX:000300"
+    risk_free_rate: float = Field(default=0.02, ge=-0.2, le=1)
+    fees: FeeConfig = Field(default_factory=FeeConfig)
+    recurring_investment: RecurringInvestmentConfig | None = None
+
+    @model_validator(mode="after")
     def validate_request(self) -> "BacktestRequest":
         if self.start_date >= self.end_date:
             raise ValueError("结束日期必须晚于开始日期")
+        plan = self.recurring_investment
+        if plan and plan.enabled:
+            if plan.first_date and not self.start_date <= plan.first_date <= self.end_date:
+                raise ValueError("首次定投日期必须在回测区间内")
+        elif not self.initial_capital:
+            raise ValueError("未开启定投时初始资金必须大于 0")
         if abs(sum(item.weight for item in self.positions) - 1) > 1e-5:
             raise ValueError("组合权重合计必须为 100%")
         if len({item.asset_id for item in self.positions}) != len(self.positions):
@@ -213,6 +291,8 @@ class OptimizationRequest(BacktestRequest):
 
     @model_validator(mode="after")
     def validate_optimization(self) -> "OptimizationRequest":
+        if self.recurring_investment and self.recurring_investment.enabled:
+            raise ValueError("定投计划仅支持历史回测")
         if self.objective not in OPTIMIZER_OBJECTIVES[self.family]:
             raise ValueError("所选优化目标与策略族不兼容")
         if self.training_years not in {1, 3, 5}:

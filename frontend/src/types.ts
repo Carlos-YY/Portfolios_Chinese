@@ -41,6 +41,7 @@ export interface Metrics {
 export interface BacktestResult {
   effective_start: string;
   effective_end: string;
+  risk_free_rate?: number;
   metrics: Metrics;
   benchmark_metrics: Metrics;
   performance: Array<{ date: string; portfolio: number; benchmark: number }>;
@@ -57,6 +58,83 @@ export interface BacktestResult {
     warnings: string[];
   };
   warnings?: string[];
+  drawdown_events?: DrawdownEvent[];
+  benchmark_attribution?: BenchmarkAttribution;
+  risk_contributions?: RiskContribution[];
+  /** Optional details returned when recurring investment is enabled. */
+  total_contributed?: number;
+  terminal_value?: number;
+  net_profit?: number;
+  investment_return?: number;
+  money_weighted_return?: number | null;
+  contribution_count?: number;
+  contribution_events?: Array<{
+    date: string; scheduled_dates: string[]; amount: number; cumulative_contributed: number;
+    nav_after: number; account_value: number; fee: number;
+  }>;
+}
+
+export type RecurringInvestmentInterval = "DAILY" | "WEEKLY" | "MONTHLY" | "QUARTERLY" | "SEMIANNUAL" | "YEARLY";
+
+export interface RecurringInvestmentRequest {
+  enabled: boolean;
+  amount: number;
+  interval: number;
+  frequency: RecurringInvestmentInterval;
+  first_date: string;
+}
+
+export interface DrawdownEvent {
+  peak_date: string;
+  trough_date: string;
+  recovery_date?: string | null;
+  depth: number;
+  days_to_trough?: number;
+  days_to_recovery?: number | null;
+  duration_days?: number;
+  recovered?: boolean;
+}
+
+export interface BenchmarkAttribution {
+  alpha: number;
+  beta: number;
+  r2: number;
+  tracking_error: number;
+  information_ratio: number;
+  upside_capture: number;
+  downside_capture: number;
+}
+
+export interface RiskContribution {
+  asset_id: string;
+  weight?: number;
+  target_weight?: number;
+  marginal_contribution?: number;
+  contribution: number;
+  contribution_pct?: number;
+}
+
+export interface PortfolioComparisonResult {
+  effective_start: string;
+  effective_end: string;
+  benchmark_id: string;
+  portfolios: Array<{
+    name: string;
+    metrics: Metrics;
+    performance: Array<{ date: string; portfolio: number; benchmark: number }>;
+  }>;
+  warnings?: string[];
+}
+
+export interface PortfolioComparisonRequest {
+  portfolios: Array<{ name: string; positions: Position[] }>;
+  start_date: string;
+  end_date: string;
+  initial_capital?: number;
+  rebalance?: string;
+  benchmark_id: string;
+  risk_free_rate?: number;
+  fees?: FeeRequest;
 }
 
 export interface OptimizationResult {
@@ -119,6 +197,7 @@ export interface BacktestRequest {
   benchmark_id: string;
   risk_free_rate: number;
   fees: FeeRequest;
+  recurring_investment?: RecurringInvestmentRequest | null;
 }
 
 export interface OptimizationRequest extends BacktestRequest {

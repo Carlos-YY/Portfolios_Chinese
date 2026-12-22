@@ -1,0 +1,74 @@
+.dx-root {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--lab-gap);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  container: diagnosis / inline-size;
+}
+.dx-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.dx-switch { flex-wrap: wrap; }
+.dx-method { font-size: 13px; color: var(--muted); }
+.dx-method strong { color: var(--ink); }
+.dx-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--lab-gap); }
+.dx-card, .dx-stack { display: flex; flex-direction: column; min-width: 0; gap: 16px; }
+.dx-card h3 { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 600; }
+.dx-card h3 svg { color: var(--muted); }
+.dx-card .dx-between select { max-width: min(100%, 160px); }
+.dx-highlight { padding: 13px 16px; border-radius: 10px; background: var(--soft); font-size: 13px; color: var(--muted); }
+.dx-highlight strong { display: block; margin-bottom: 4px; font-size: 16px; color: var(--ink); }
+.dx-scroll { overflow: auto; max-height: 360px; }
+.dx-scroll:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.dx-group, .dx-pair, .dx-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 70px 74px;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 13px;
+  text-align: right;
+  padding: 11px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.dx-group > :first-child, .dx-pair > :first-child, .dx-row > :first-child { text-align: left; }
+.dx-head { color: var(--muted); background: var(--paper); position: sticky; top: 0; z-index: 1; font-weight: 500; }
+.dx-detail summary { cursor: pointer; list-style: none; }
+.dx-detail summary::-webkit-details-marker { display: none; }
+.dx-detail summary:hover, .dx-detail[open] summary { background: var(--soft); }
+.dx-detail summary b { display: inline-block; margin-right: 6px; background: var(--accent-soft); color: var(--teal); border-radius: 5px; text-align: center; min-width: 21px; }
+.dx-detail summary > :first-child::after { content: " ＋"; color: var(--muted); }
+.dx-detail[open] summary > :first-child::after { content: " −"; }
+.dx-detail summary > :nth-child(3), .dx-row strong { font-weight: 600; color: var(--teal); }
+.dx-bar { grid-column: 1/-1; display: grid; gap: 3px; margin-block: 3px; }
+.dx-bar i, .dx-pair i { transition: width .28s var(--ease); }
+.dx-bar i { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--muted) 65%, var(--paper)); }
+.dx-bar i + i { background: var(--teal); }
+.dx-bar i.dx-hedge { background: var(--gold); }
+.dx-member { color: var(--muted); padding-left: 16px; }
+.dx-pair { position: relative; }
+.dx-pair.dx-head { position: sticky; }
+.dx-pair em { color: var(--muted); font-style: normal; }
+.dx-pair small, .dx-row small { color: var(--muted); display: block; font-size: 11px; }
+.dx-pair i { position: absolute; bottom: 0; left: 0; border-radius: 2px; height: 2px; background: var(--gold); opacity: .7; }
+.dx-simulation { gap: 24px; }
+.dx-control { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; color: var(--muted); font-size: 13px; }
+.dx-control input { width: 100%; accent-color: var(--teal); min-height: 32px; cursor: pointer; }
+.dx-row { grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr)); }
+.dx-removal { width: 100%; color: var(--ink); }
+.dx-removal:hover, .dx-pair:not(.dx-head):hover, .dx-preview .dx-row:not(.dx-head):hover { background: var(--soft); }
+.dx-removal[aria-pressed=true] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--teal); }
+.dx-preview { padding-left: 24px; border-left: 1px solid var(--line); }
+.dx-weights { max-height: 214px; }
+.dx-scroll :is(button, summary):focus-visible { outline-offset: -2px; }
+@container diagnosis (max-width: 840px) {
+  .dx-columns { grid-template-columns: minmax(0, 1fr); }
+  .dx-preview { padding: 16px 0 0; border: 0; border-top: 1px solid var(--line); }
+  .dx-scroll { max-height: 280px; }
+}
+@container diagnosis (max-width: 430px) {
+  .dx-group, .dx-pair { grid-template-columns: minmax(0, 1fr) 58px 62px; }
+  .dx-group, .dx-pair, .dx-row { padding-inline: 4px; column-gap: 4px; }
+  .dx-row { grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, .9fr)); font-size: 11px; }
+  .dx-group, .dx-pair { font-size: 12px; }
+  .dx-preview .lab-btn { width: 100%; justify-content: center; }
+}

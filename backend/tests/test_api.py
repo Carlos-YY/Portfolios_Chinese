@@ -42,6 +42,16 @@ def _portfolio_payload(name="测试组合"):
     }
 
 
+def test_backtest_openapi_exposes_recurring_investment_schema():
+    schema = main.app.openapi()
+    backtest = schema["components"]["schemas"]["BacktestRequest"]["properties"]
+    assert "recurring_investment" in backtest
+    recurring = schema["components"]["schemas"]["RecurringInvestmentConfig"]["properties"]
+    assert {"enabled", "amount", "frequency", "interval", "first_date"} <= set(recurring)
+    frequency = schema["components"]["schemas"]["RecurringInvestmentFrequency"]["enum"]
+    assert "DAILY" in frequency and "MONTHLY" in frequency
+
+
 def test_portfolio_and_async_backtest_contract(tmp_path, monkeypatch):
     database = create_database(tmp_path / "portfolio.db")
     database.upsert_assets([
@@ -99,6 +109,54 @@ def test_portfolio_and_async_backtest_contract(tmp_path, monkeypatch):
         assert job["result"]["metrics"]["total_return"] > 0
         assert job["request"]["rebalance"] == "QUARTERLY"
         assert client.get("/api/runs").json()[0]["job_id"] == job_id
+
+        recurring_payload = {
+            "positions": _portfolio_payload()["positions"],
+            "start_date": date(2024, 1, 2).isoformat(),
+            "end_date": date(2024, 6, 28).isoformat(),
+            "recurring_investment": {
+                "enabled": True, "amount": 1000, "frequency": "MONTHLY", "interval": 2,
+                "first_date": "2024-01-06",
+            },
+        }
+        for invalid in [{"interval": 0}, {"interval": 1.5}, {"amount": 0}, {"first_date": "2024-07-01"}]:
+            bad = {**recurring_payload, "recurring_investment": {**recurring_payload["recurring_investment"], **invalid}}
+            assert client.post("/api/backtests", json=bad).status_code == 422
+        recurring = client.post("/api/backtests", json=recurring_payload)
+        assert recurring.status_code == 202
+        recurring_job_id = recurring.json()["job_id"]
+        for _ in range(100):
+            recurring_job = client.get(f"/api/jobs/{recurring_job_id}").json()
+            if recurring_job["status"] not in {"PENDING", "RUNNING"}:
+                break
+            time.sleep(0.01)
+        assert recurring_job["status"] == "COMPLETED"
+        assert recurring_job["request"]["recurring_investment"]["frequency"] == "MONTHLY"
+        assert recurring_job["result"]["total_contributed"] == recurring_job["request"]["initial_capital"] + 3000
+        assert [e["date"] for e in recurring_job["result"]["contribution_events"]] == ["2024-01-08", "2024-03-06", "2024-05-06"]
+
+        comparison = client.post("/api/comparisons", json={
+            "portfolios": [
+                {"name": "组合甲", "positions": _portfolio_payload()["positions"]},
+                {"name": "组合乙", "positions": [
+                    {**_portfolio_payload()["positions"][0], "weight": 0.4},
+                    {**_portfolio_payload()["positions"][1], "weight": 0.6},
+                ]},
+            ],
+            "start_date": date(2024, 1, 2).isoformat(),
+            "end_date": date(2024, 6, 28).isoformat(),
+            "benchmark_id": "INDEX:000300",
+        })
+        assert comparison.status_code == 202
+        comparison_job_id = comparison.json()["job_id"]
+        for _ in range(100):
+            comparison_job = client.get(f"/api/jobs/{comparison_job_id}").json()
+            if comparison_job["status"] not in {"PENDING", "RUNNING"}:
+                break
+            time.sleep(0.01)
+        assert comparison_job["status"] == "COMPLETED"
+        assert len(comparison_job["result"]["portfolios"]) == 2
+        assert comparison_job["result"]["portfolios"][0]["performance"]
 
         assert client.delete(f"/api/portfolios/{portfolio_id}").status_code == 204
         assert client.get("/api/portfolios").json() == []

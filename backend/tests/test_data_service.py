@@ -1,9 +1,13 @@
+import json
+from datetime import date
+
 import pandas as pd
 import pytest
 
 from app.database import create_database
-from app.schemas import Asset, AssetType
+from app.schemas import Asset, AssetType, LabRequest, PortfolioPosition
 from app.services.data_service import MarketDataError, MarketDataService
+from app.services.lab import prepare_lab
 
 
 def test_normalize_chinese_history_columns():
@@ -136,3 +140,107 @@ def test_normalize_history_rejects_nonpositive_close():
     })
     with pytest.raises(MarketDataError, match="非正"):
         MarketDataService.normalize_history(raw)
+
+
+def test_history_reuses_saved_prices_and_only_fetches_missing_tail(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    asset = Asset(id="ETF:510300", code="510300", name="沪深300ETF", asset_type=AssetType.ETF, exchange="SH")
+    database.upsert_assets([asset])
+    path = service._cache_path(database.get_asset("ETF:510300"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cached_dates = pd.bdate_range("2024-01-02", periods=3)
+    pd.DataFrame({
+        "date": cached_dates, "open": 1.0, "close": 1.1, "high": 1.2, "low": 0.9,
+        "volume": 100, "amount": 1000,
+    }).to_parquet(path, index=False)
+    calls = []
+
+    def fetch(_asset, start, end):
+        calls.append((start, end))
+        dates = pd.bdate_range(start, end)
+        return pd.DataFrame({
+            "date": dates, "open": 1.0, "close": [2.0] * len(dates), "high": 2.2, "low": 1.9,
+            "volume": 100, "amount": 1000,
+        }), "tencent"
+
+    monkeypatch.setattr(service, "_fetch_history", fetch)
+    result = service.get_history("ETF:510300", pd.Timestamp("2024-01-02").date(), pd.Timestamp("2024-01-09").date())
+
+    assert calls == [(pd.Timestamp("2024-01-05").date(), pd.Timestamp("2024-01-09").date())]
+    assert result["date"].min() == pd.Timestamp("2024-01-02")
+    assert result["date"].max() == pd.Timestamp("2024-01-09")
+    assert len(result) == 6
+    assert service.get_history(
+        "ETF:510300", pd.Timestamp("2024-01-02").date(), pd.Timestamp("2024-01-04").date()
+    )["close"].tolist() == [1.1, 1.1, 1.1]
+    assert len(calls) == 1
+
+
+def test_history_fetches_only_the_middle_gap_from_coverage(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    asset = Asset(id="ETF:510300", code="510300", name="沪深300ETF", asset_type=AssetType.ETF, exchange="SH")
+    database.upsert_assets([asset])
+    path = service._cache_path(database.get_asset("ETF:510300"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    dates = pd.bdate_range("2024-01-02", periods=3).append(pd.bdate_range("2024-01-15", periods=3))
+    pd.DataFrame({
+        "date": dates, "open": 1.0, "close": 1.1, "high": 1.2, "low": 0.9,
+        "volume": 100, "amount": 1000,
+    }).to_parquet(path, index=False)
+    path.with_suffix(".meta.json").write_text(json.dumps({
+        "coverage_ranges": [["2024-01-02", "2024-01-04"], ["2024-01-15", "2024-01-17"]],
+    }), encoding="utf-8")
+    calls = []
+
+    def fetch(_asset, start, end):
+        calls.append((start, end))
+        dates = pd.bdate_range(start, end)
+        return pd.DataFrame({
+            "date": dates, "open": 1.0, "close": 2.0, "high": 2.2, "low": 1.9,
+            "volume": 100, "amount": 1000,
+        }), "tencent"
+
+    monkeypatch.setattr(service, "_fetch_history", fetch)
+    result = service.get_history(
+        "ETF:510300", date(2024, 1, 2), date(2024, 1, 17)
+    )
+
+    assert calls == [(date(2024, 1, 5), date(2024, 1, 14))]
+    assert result["date"].min() == pd.Timestamp("2024-01-02")
+    assert result["date"].max() == pd.Timestamp("2024-01-17")
+
+
+def test_backtest_matrix_and_laboratory_both_use_shared_cached_history(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    database.upsert_assets([
+        Asset(id="A_STOCK:000001", code="000001", name="平安银行", asset_type=AssetType.A_STOCK, exchange="SZ"),
+        Asset(id="INDEX:000300", code="000300", name="沪深300", asset_type=AssetType.INDEX, exchange="CSI"),
+    ])
+    calls = []
+
+    def get_history(asset_id, start, end, force=False):
+        calls.append(asset_id)
+        dates = pd.bdate_range("2024-01-02", periods=70)
+        return pd.DataFrame({
+            "date": dates, "open": 1.0, "close": 1.1, "high": 1.2, "low": 0.9,
+            "volume": 100, "amount": 1000,
+        })
+
+    monkeypatch.setattr(service, "get_history", get_history)
+    service.load_price_matrix(
+        [PortfolioPosition(asset_id="A_STOCK:000001", weight=1)],
+        "INDEX:000300", date(2024, 1, 2), date(2024, 4, 1),
+    )
+    assert calls == ["A_STOCK:000001", "INDEX:000300"]
+    calls.clear()
+    lab = LabRequest.model_validate({
+        "name": "共享缓存",
+        "positions": [{"asset_id": "A_STOCK:000001", "weight": 1}],
+        "start_date": "2024-01-02", "end_date": "2024-04-01",
+    })
+    result = prepare_lab(service, lab, lambda *_: None)
+    assert calls == ["A_STOCK:000001"]
+    assert len(result["prices"]) == 70

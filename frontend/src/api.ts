@@ -1,5 +1,5 @@
 import type {
-  Asset, BacktestRequest, Job, OptimizationRequest, Portfolio, Position, RunSummary,
+  Asset, BacktestRequest, Job, OptimizationRequest, Portfolio, Position, RunSummary, PortfolioComparisonRequest, PortfolioComparisonResult,
 } from "./types";
 
 export class ApiError extends Error {
@@ -65,10 +65,14 @@ export const api = {
       body: JSON.stringify({ name, positions, expected_version: expectedVersion }),
     }),
   deletePortfolio: (id: string) => request<void>(`/api/portfolios/${id}`, { method: "DELETE" }),
+  loadLab: (name: string, positions: Position[], start_date: string, end_date: string) =>
+    request<{ job_id: string }>("/api/lab", { method: "POST", body: JSON.stringify({ name, positions, start_date, end_date }) }),
   runBacktest: (payload: BacktestRequest) =>
     request<{ job_id: string }>("/api/backtests", { method: "POST", body: JSON.stringify(payload) }),
   runOptimization: (payload: OptimizationRequest) =>
     request<{ job_id: string }>("/api/optimizations", { method: "POST", body: JSON.stringify(payload) }),
+  comparePortfolios: (payload: PortfolioComparisonRequest) =>
+    request<{ job_id: string }>("/api/comparisons", { method: "POST", body: JSON.stringify(payload) }),
   job: <T>(id: string, includeResult = true, signal?: AbortSignal) =>
     request<Job<T>>(`/api/jobs/${id}?include_result=${includeResult}`, { signal }),
   cancelJob: (id: string) => request<{ cancelled: boolean }>(`/api/jobs/${id}/cancel`, { method: "POST" }),
