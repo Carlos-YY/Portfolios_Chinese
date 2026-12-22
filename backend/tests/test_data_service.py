@@ -244,3 +244,98 @@ def test_backtest_matrix_and_laboratory_both_use_shared_cached_history(tmp_path,
     result = prepare_lab(service, lab, lambda *_: None)
     assert calls == ["A_STOCK:000001"]
     assert len(result["prices"]) == 70
+
+
+def test_late_listed_asset_error_reports_code_and_listing_date(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    database.upsert_assets([
+        Asset(id="A_STOCK:000001", code="000001", name="平安银行", asset_type=AssetType.A_STOCK, exchange="SZ"),
+        Asset(id="INDEX:000300", code="000300", name="沪深300", asset_type=AssetType.INDEX, exchange="CSI"),
+    ])
+    frames = {
+        "INDEX:000300": pd.DataFrame({
+            "date": pd.bdate_range("2024-01-02", periods=120), "close": 100.0,
+        }),
+        "A_STOCK:000001": pd.DataFrame({
+            "date": pd.bdate_range("2024-02-01", periods=100), "close": 10.0,
+        }),
+    }
+
+    def get_history(asset_id, start, end, force=False):
+        frame = frames[asset_id]
+        dates = pd.to_datetime(frame["date"])
+        return frame[(dates.dt.date >= start) & (dates.dt.date <= end)].reset_index(drop=True)
+
+    monkeypatch.setattr(service, "get_history", get_history)
+    with pytest.raises(MarketDataError, match="000001 上市时间为：2024-02-01"):
+        service.load_price_matrix(
+            [PortfolioPosition(asset_id="A_STOCK:000001", weight=1)],
+            "INDEX:000300", date(2024, 1, 1), date(2024, 6, 30),
+        )
+
+
+def test_unreadable_history_error_identifies_asset(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    database.upsert_assets([
+        Asset(id="A_STOCK:000001", code="000001", name="平安银行", asset_type=AssetType.A_STOCK, exchange="SZ"),
+        Asset(id="INDEX:000300", code="000300", name="沪深300", asset_type=AssetType.INDEX, exchange="CSI"),
+    ])
+
+    def get_history(*_args, **_kwargs):
+        raise MarketDataError("平安银行 在所选日期内没有行情")
+
+    monkeypatch.setattr(service, "get_history", get_history)
+    with pytest.raises(MarketDataError) as error:
+        service.load_price_matrix(
+            [PortfolioPosition(asset_id="A_STOCK:000001", weight=1)],
+            "INDEX:000300", date(2024, 1, 1), date(2024, 6, 30),
+        )
+    assert "000001 上市时间为：" in str(error.value)
+
+
+def test_history_before_listing_reports_listing_date(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    database.upsert_assets([
+        Asset(id="A_STOCK:000001", code="000001", name="平安银行", asset_type=AssetType.A_STOCK, exchange="SZ"),
+        Asset(id="INDEX:000300", code="000300", name="沪深300", asset_type=AssetType.INDEX, exchange="CSI"),
+    ])
+    frame = pd.DataFrame({"date": pd.bdate_range("2024-02-01", periods=100), "close": 10.0})
+
+    def get_history(asset_id, start, end, force=False):
+        dates = pd.to_datetime(frame["date"])
+        result = frame[(dates.dt.date >= start) & (dates.dt.date <= end)].reset_index(drop=True)
+        if result.empty:
+            raise MarketDataError("平安银行 在所选日期内没有行情")
+        return result
+
+    monkeypatch.setattr(service, "get_history", get_history)
+    with pytest.raises(MarketDataError) as error:
+        service.load_price_matrix(
+            [PortfolioPosition(asset_id="A_STOCK:000001", weight=1)],
+            "INDEX:000300", date(2024, 1, 1), date(2024, 1, 15),
+        )
+    assert str(error.value) == "000001 上市时间为：2024-02-01"
+
+
+def test_non_trading_start_does_not_report_a_listing_error(tmp_path, monkeypatch):
+    database = create_database(tmp_path / "portfolio.db")
+    service = MarketDataService(database, tmp_path / "prices")
+    database.upsert_assets([
+        Asset(id="A_STOCK:000001", code="000001", name="平安银行", asset_type=AssetType.A_STOCK, exchange="SZ"),
+        Asset(id="INDEX:000300", code="000300", name="沪深300", asset_type=AssetType.INDEX, exchange="CSI"),
+    ])
+    frame = pd.DataFrame({"date": pd.bdate_range("2024-01-02", periods=120), "close": 10.0})
+
+    def get_history(asset_id, start, end, force=False):
+        dates = pd.to_datetime(frame["date"])
+        return frame[(dates.dt.date >= start) & (dates.dt.date <= end)].reset_index(drop=True)
+
+    monkeypatch.setattr(service, "get_history", get_history)
+    prices, _, _ = service.load_price_matrix(
+        [PortfolioPosition(asset_id="A_STOCK:000001", weight=1)],
+        "INDEX:000300", date(2024, 1, 1), date(2024, 6, 30),
+    )
+    assert len(prices) == 120

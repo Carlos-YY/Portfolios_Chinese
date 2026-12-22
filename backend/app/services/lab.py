@@ -13,6 +13,7 @@ def prepare_lab(market: MarketDataService, request: LabRequest, progress: Callab
     columns = []
     positions = []
     warnings = []
+    entries = []
     count = len(request.positions)
     total = sum(p.weight for p in request.positions)
     for i, p in enumerate(request.positions):
@@ -20,15 +21,17 @@ def prepare_lab(market: MarketDataService, request: LabRequest, progress: Callab
         if not asset:
             raise MarketDataError("组合含未知标的，请重新同步资产库")
         progress(5 + 80 * i // count, f"正在读取 {asset['name']} · {i + 1}/{count}")
-        history = market.get_history(p.asset_id, request.start_date, request.end_date)
+        history = market.load_history(asset, request.start_date, request.end_date)
         series = history.set_index('date')['close'].rename(p.asset_id).sort_index()
         valid = series.where(np.isfinite(series) & (series > 0))
         if valid.isna().any():
             warnings.append(f"{asset['name']} 排除 {valid.isna().sum()} 条无效价格")
         columns.append(valid)
+        entries.append((asset, history))
         positions.append({"asset_id": p.asset_id, "code": asset['code'], "name": asset['name'],
                           "asset_type": asset['asset_type'], "weight": p.weight / total})
 
+    market.check_start_coverage(entries, request.start_date)
     progress(90, "对齐所有资产的真实报价日期")
     panel = pd.concat(columns, axis=1, sort=True)
     common = panel.dropna()

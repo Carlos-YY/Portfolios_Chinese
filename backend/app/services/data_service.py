@@ -319,6 +319,99 @@ class MarketDataService:
         mask = (dates.dt.date >= start) & (dates.dt.date <= end)
         return frame.loc[mask].sort_values("date").reset_index(drop=True)
 
+    @staticmethod
+    def _history_first_date(history: pd.DataFrame | None) -> date | None:
+        if history is None or history.empty or "date" not in history:
+            return None
+        dates = pd.to_datetime(history["date"], errors="coerce").dropna()
+        return dates.min().date() if not dates.empty else None
+
+    def _cached_first_date(self, asset: dict[str, Any]) -> date | None:
+        path = self._cache_path(asset)
+        if not path.exists():
+            return None
+        try:
+            cached = pd.read_parquet(path, columns=["date"])
+        except Exception:
+            return None
+        return self._history_first_date(cached)
+
+    def listing_date(
+        self, asset: dict[str, Any], fallback: date | None = None, start: date | None = None,
+    ) -> date | None:
+        """Find the earliest quote date for an asset, including before a requested window."""
+        earliest = fallback
+        cached = self._cached_first_date(asset)
+        if cached is not None and (earliest is None or cached < earliest):
+            earliest = cached
+        if start is not None and earliest is not None and earliest <= start:
+            return earliest
+        if start is not None:
+            try:
+                probe = self.get_history(asset["id"], date(1990, 1, 1), start)
+                first = self._history_first_date(probe)
+            except MarketDataError:
+                first = None
+            if first is not None and (earliest is None or first < earliest):
+                earliest = first
+            if earliest is not None and earliest <= start:
+                return earliest
+        if earliest is None:
+            try:
+                history = self.get_history(asset["id"], date(1990, 1, 1), date.today())
+                first = self._history_first_date(history)
+            except MarketDataError:
+                first = None
+            if first is not None:
+                earliest = first
+        return earliest
+
+    def load_history(self, asset: dict[str, Any], start: date, end: date) -> pd.DataFrame:
+        """Load a history and identify the asset when its data cannot be read."""
+        try:
+            return self.get_history(asset["id"], start, end)
+        except MarketDataError as exc:
+            listing = self.listing_date(asset, start=start)
+            if listing is not None and listing > start:
+                raise MarketDataError(f"{asset['code']} 上市时间为：{listing.isoformat()}") from exc
+            label = listing.isoformat() if listing else "未知"
+            raise MarketDataError(f"{asset['code']} 上市时间为：{label}；{exc}") from exc
+
+    def check_start_coverage(
+        self, entries: list[tuple[dict[str, Any], pd.DataFrame]], start: date,
+    ) -> None:
+        dated: list[tuple[dict[str, Any], date]] = []
+        for asset, history in entries:
+            first = self._history_first_date(history)
+            if first is None:
+                listing = self.listing_date(asset, start=start)
+                label = listing.isoformat() if listing else "未知"
+                raise MarketDataError(f"{asset['code']} 上市时间为：{label}")
+            dated.append((asset, first))
+        if not dated:
+            return
+        market_first = min(first for _, first in dated)
+        # A start on a weekend or holiday moves the first quote forward. Only
+        # treat the earliest series as a listing candidate when the gap is too
+        # large to be a normal market closure.
+        check_earliest = market_first > start and (market_first - start).days > 14
+        checked_earliest = False
+        offenders: list[tuple[str, date]] = []
+        for asset, first in dated:
+            should_check = first > market_first
+            if check_earliest and first == market_first and not checked_earliest:
+                should_check = True
+                checked_earliest = True
+            if not should_check:
+                continue
+            listing = self.listing_date(asset, fallback=first, start=start)
+            if listing is not None and listing > start:
+                offenders.append((asset["code"], listing))
+        if offenders:
+            raise MarketDataError(
+                "；".join(f"{code} 上市时间为：{listing.isoformat()}" for code, listing in offenders)
+            )
+
     def _fetch_history(self, asset: dict[str, Any], start: date, end: date) -> tuple[pd.DataFrame, str]:
         ak = self._akshare()
         symbol = _market_symbol(asset)
@@ -394,21 +487,25 @@ class MarketDataService:
     ) -> tuple[pd.DataFrame, pd.Series, list[dict[str, Any]]]:
         series: list[pd.Series] = []
         assets: list[dict[str, Any]] = []
+        entries: list[tuple[dict[str, Any], pd.DataFrame]] = []
         total = len(positions) + 1
         for index, position in enumerate(positions):
             asset = self.database.get_asset(position.asset_id)
             if not asset:
                 raise MarketDataError(f"找不到资产 {position.asset_id}")
-            history = self.get_history(position.asset_id, start, end)
+            history = self.load_history(asset, start, end)
             prices = history.set_index("date")["close"].rename(position.asset_id)
             series.append(prices)
             assets.append(asset)
+            entries.append((asset, history))
             if progress:
                 progress(5 + int(35 * (index + 1) / total), f"已载入 {asset['name']}")
         benchmark_asset = self.database.get_asset(benchmark_id)
         if not benchmark_asset:
             raise MarketDataError("找不到所选基准")
-        benchmark_history = self.get_history(benchmark_id, start, end)
+        benchmark_history = self.load_history(benchmark_asset, start, end)
         benchmark = benchmark_history.set_index("date")["close"].rename(benchmark_id)
+        entries.append((benchmark_asset, benchmark_history))
+        self.check_start_coverage(entries, start)
         matrix = pd.concat(series, axis=1).sort_index()
         return matrix, benchmark.sort_index(), assets
